@@ -9,11 +9,10 @@ game still runs: text falls back to the default bold font and sprites to plain b
 
 from __future__ import annotations
 
-import colorsys
 from pathlib import Path
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPixmap, QTransform
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPixmap, QTransform
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -24,52 +23,62 @@ FG, MUTED = QColor("#f5e9b8"), QColor("#8d9bb5")
 YOU, CPU, WARN, BAD = QColor("#8fd07a"), QColor("#f0685c"), QColor("#f2c65a"), QColor("#ff4d4d")
 ROPE_A, ROPE_B, ROPE_SHADE = QColor("#e0bb6a"), QColor("#a9813a"), QColor("#5e4128")
 
-# sprite sheets: frame width, frame height, frames, ms per frame, x of the feet inside a frame
-SHEETS = {"idle": ("roy-idle.png", 39, 92, 1, 0, 21),
-          "wave": ("roy-wave.png", 55, 92, 3, 400, 21),
+# sprite sheets for the calibration screens: frame width, frame height, frames, ms per frame,
+# x of the feet inside a frame
+SHEETS = {"wave": ("roy-wave.png", 55, 92, 3, 400, 21),
           "sit": ("roy-sit.png", 54, 90, 3, 500, 29)}
-HAND_UP = 31         # the hands of the idle sprite are this many sprite pixels above the feet
-HAND_OUT = 12        # ... and this many pixels in front of the feet (towards the opponent)
+
+# Arena poses, one PNG per frame, every image facing right (the player is drawn mirrored).
+# name: (files, ms per frame, size, [(anchor x, hand x, hand y) per frame])
+#   size:   on-screen size of one sprite pixel, relative to Roy's idle sprite (the source
+#           images were drawn at different pixel densities; this keeps the bodies the same size)
+#   anchor: x of the body's centre over the feet; hand: where the rope is held (sprite pixels)
+POSES = {
+    "you": {
+        "idle": (["roy-idle.png"], 0, 1.0, [(21, 33, 60)]),
+        "pull": (["roy-pull-1.png", "roy-pull-2.png"], 260, 0.80, [(40, 68, 53), (40, 70, 52)]),
+        "drag": (["roy-drag.png"], 0, 0.93, [(28, 56, 45)]),
+        "down": (["roy-down.png"], 0, 0.97, [(23, 31, 59)]),
+    },
+    "cpu": {
+        "idle": (["robot-idle.png"], 0, 0.73, [(52, 92, 107)]),
+        "pull": (["robot-pull-1.png", "robot-pull-2.png"], 260, 0.73, [(55, 99, 68), (50, 91, 68)]),
+        "drag": (["robot-drag.png"], 0, 0.73, [(42, 91, 66)]),
+        "win": (["robot-win.png"], 0, 0.73, [(54, 80, 100)]),
+    },
+}
+HI = 4               # non-integer sizes are drawn smoothly from a 4x nearest-neighbour copy
 FOREST_GROUND = 139  # row of forest.png where the grass starts
 FOREST_CROP = 30     # rows cut off the top of the forest (canopy) to keep the scene short
 
 
 class Sprite:
-    """One animation: a list of frames facing right and the same frames mirrored."""
+    """One animation: frames facing right (they may differ in size), with per-frame anchors."""
 
-    def __init__(self, frames: list[QPixmap], frame_ms: int, anchor_x: int):
+    def __init__(self, frames: list[QPixmap], frame_ms: int, anchors: list[int],
+                 hands: list[tuple[int, int]] | None = None, size: float = 1.0):
         self.frames = frames
-        self.mirrored = [f.transformed(QTransform().scale(-1, 1)) for f in frames]
         self.frame_ms = frame_ms
-        self.anchor_x = anchor_x
-        self.w, self.h = frames[0].width(), frames[0].height()
+        self.anchors = anchors
+        self.hands = hands
+        self.size = size
+        self._cache: dict[tuple[int, bool, bool], QPixmap] = {}
 
-    def frame(self, t: float, mirror: bool) -> QPixmap:
-        i = int(t * 1000 / self.frame_ms) % len(self.frames) if self.frame_ms else 0
-        return (self.mirrored if mirror else self.frames)[i]
+    def index(self, t: float) -> int:
+        return int(t * 1000 / self.frame_ms) % len(self.frames) if self.frame_ms else 0
 
-
-def _rival(img: QImage) -> QImage:
-    """Palette swap for the computer: blue hoodie -> red, skin -> cold metal, hair -> black."""
-    out = img.convertToFormat(QImage.Format.Format_ARGB32)
-    for y in range(out.height()):
-        for x in range(out.width()):
-            c = out.pixelColor(x, y)
-            if c.alpha() == 0:
-                continue
-            h, s, v = colorsys.rgb_to_hsv(c.redF(), c.greenF(), c.blueF())
-            deg = h * 360
-            if 180 <= deg <= 260 and s > 0.12:            # hoodie and shoes
-                h, s, v = 0.0, min(1.0, s * 1.9 + 0.15), v * 0.95
-            elif 8 <= deg <= 40 and s > 0.38 and v > 0.45:  # skin
-                h, s, v = 0.50, 0.22, v * 0.92
-            elif 8 <= deg <= 40 and s > 0.38:             # hair
-                s, v = 0.15, v * 0.55
-            else:                                         # trousers
-                s, v = s * 0.4, v * 0.55
-            r, g, b = colorsys.hsv_to_rgb(h, s, v)
-            out.setPixelColor(x, y, QColor.fromRgbF(r, g, b, c.alphaF()))
-    return out
+    def pixmap(self, i: int, mirror: bool, hi: bool) -> QPixmap:
+        """Frame i, optionally mirrored and/or enlarged HI x with nearest neighbour (cached)."""
+        key = (i, mirror, hi)
+        if key not in self._cache:
+            pm = self.frames[i]
+            if mirror:
+                pm = pm.transformed(QTransform().scale(-1, 1))
+            if hi:
+                pm = pm.scaled(pm.width() * HI, pm.height() * HI, Qt.AspectRatioMode.IgnoreAspectRatio,
+                               Qt.TransformationMode.FastTransformation)
+            self._cache[key] = pm
+        return self._cache[key]
 
 
 class Art:
@@ -83,21 +92,28 @@ class Art:
         self.you: dict[str, Sprite] = {}
         self.cpu: dict[str, Sprite] = {}
         for name, (fn, fw, fh, n, ms, ax) in SHEETS.items():
-            img = QImage(str(ASSETS / fn))
-            if img.isNull():
-                continue
-            for dst, sheet in ((self.you, img), (self.cpu, _rival(img))):
-                pm = QPixmap.fromImage(sheet)
-                dst[name] = Sprite([pm.copy(i * fw, 0, fw, fh) for i in range(n)], ms, ax)
-        face = QImage(str(ASSETS / "roy-face.png"))
-        self.face_you = None if face.isNull() else QPixmap.fromImage(face)
-        self.face_cpu = None if face.isNull() else QPixmap.fromImage(_rival(face))
+            pm = QPixmap(str(ASSETS / fn))
+            if not pm.isNull():
+                self.you[name] = Sprite([pm.copy(i * fw, 0, fw, fh) for i in range(n)], ms, [ax] * n)
+        for who, dst in (("you", self.you), ("cpu", self.cpu)):
+            for name, (files, ms, size, marks) in POSES[who].items():
+                frames = [QPixmap(str(ASSETS / fn)) for fn in files]
+                if any(f.isNull() for f in frames):
+                    continue                  # missing file: the game draws a plain block instead
+                dst[name] = Sprite(frames, ms, [m[0] for m in marks], [(m[1], m[2]) for m in marks], size)
+        self.face_you = self._image("roy-face.png")
+        self.face_cpu = self._image("robot-face.png")
         forest = QPixmap(str(ASSETS / "forest.png"))
         self.forest = None
         if not forest.isNull():
             f = forest.copy(0, FOREST_CROP, forest.width(), forest.height() - FOREST_CROP)
             self.forest = (f, f.transformed(QTransform().scale(-1, 1)))
         self._scan: QPixmap | None = None
+
+    @staticmethod
+    def _image(fn: str) -> QPixmap | None:
+        pm = QPixmap(str(ASSETS / fn))
+        return None if pm.isNull() else pm
 
     # ------------------------------------------------------------------ text
     def font(self, px: int) -> QFont:
@@ -199,26 +215,42 @@ class Art:
     def actor(self, p: QPainter, sprite: Sprite | None, color: QColor, foot_x: float, ground: float,
               s: int, t: float = 0.0, mirror: bool = False, lean: float = 0.0, dy: int = 0):
         """Draw a sprite standing at (foot_x, ground). lean shears it sideways row by row
-        (top of the head moves by lean * height), which keeps the pixels square."""
+        (top of the head moves by lean * height), which keeps the pixels square.
+        One sprite pixel is s * sprite.size screen pixels; when that is not a whole number the
+        frame is drawn smoothly from a HI x nearest-neighbour copy, so the pixels stay sharp."""
         if sprite is None:
             p.fillRect(QRectF(foot_x - 12 * s, ground - 60 * s, 24 * s, 60 * s), color)
             return
-        pm = sprite.frame(t, mirror)
-        ax = sprite.w - sprite.anchor_x if mirror else sprite.anchor_x
+        i = sprite.index(t)
+        z = s * sprite.size
+        hi = abs(z - round(z)) > 1e-6
+        pm = sprite.pixmap(i, mirror, hi)
+        w, h = sprite.frames[i].width(), sprite.frames[i].height()
+        ax = w - sprite.anchors[i] if mirror else sprite.anchors[i]
         p.save()
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, hi)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(0, 0, 0, 70))                       # ground shadow
-        p.drawRect(QRectF(foot_x - 14 * s, ground - s, 28 * s, 2 * s))
+        half = max(14 * s, 0.3 * w * z)
+        p.drawRect(QRectF(foot_x - half, ground - s, 2 * half, 2 * s))
         p.translate(round(foot_x), round(ground + dy))
         p.shear(-lean, 0)
-        p.drawPixmap(QRectF(-ax * s, -sprite.h * s, sprite.w * s, sprite.h * s), pm, QRectF(pm.rect()))
+        p.drawPixmap(QRectF(-ax * z, -h * z, w * z, h * z), pm, QRectF(pm.rect()))
         p.restore()
 
     @staticmethod
-    def hand(foot_x: float, ground: float, s: int, facing: int, lean: float, dy: int = 0) -> QPointF:
-        """Where the rope meets the hand of an idle sprite (facing: +1 looks right, -1 left)."""
-        return QPointF(foot_x + facing * HAND_OUT * s + lean * HAND_UP * s, ground + dy - HAND_UP * s)
+    def hand(sprite: Sprite | None, foot_x: float, ground: float, s: int, t: float = 0.0,
+             mirror: bool = False, dy: int = 0) -> QPointF:
+        """Where the rope meets the hand of a pose drawn with actor() at the same arguments
+        (mirror=True: the sprite looks left)."""
+        sign = -1 if mirror else 1
+        if sprite is None or not sprite.hands:
+            return QPointF(foot_x + sign * 12 * s, ground + dy - 31 * s)
+        i = sprite.index(t)
+        hx, hy = sprite.hands[i]
+        z = s * sprite.size
+        return QPointF(foot_x + sign * (hx - sprite.anchors[i]) * z,
+                       ground + dy - (sprite.frames[i].height() - hy) * z)
 
     def rope(self, p: QPainter, a: QPointF, b: QPointF, s: int, flag_x: float):
         """Twisted rope from hand a to hand b, drawn in sprite pixels, with a red flag."""
