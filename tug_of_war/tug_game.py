@@ -1,7 +1,7 @@
 """EEG Tug-of-War against the computer.
 
 Your concentration index (CI) from 2 forehead EEG channels sets how hard you pull.
-Stages: signal check -> calibration (57 s guided clench step, SPACE, then 90 s rest) -> rounds of up to 60 s.
+Stages: EE GAMES intro (any key skips) -> signal check -> calibration (57 s guided clench step, SPACE, then 90 s rest) -> rounds of up to 60 s.
 
 Keys:  SPACE start / continue    B recalibrate    Q quit
        C signal check (between rounds)    L load a saved calibration
@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QFileDialog, QWidget
 
@@ -56,6 +56,12 @@ CLENCH_PROMPT = {"relax": ("RELAX YOUR FACE", "jaw loose, forehead smooth", YOU)
 # how a phase is named in the "next:" hint shown while relaxing
 CLENCH_NEXT = {"clench": "clench your jaw", "frown": "frown", "switch": "switch to frowning"}
 PLOT_S = 30.0
+# EE GAMES intro: the sound (assets/ee-games-intro.wav) and when each part of the logo appears
+# on it, in seconds from the start: the hit of the sting, "E.", "E.", "GAMES", "It's all...",
+# "...in your head", then the fade out
+INTRO_SOUND = "ee-games-intro.wav"
+INTRO_HIT, INTRO_E1, INTRO_E2, INTRO_GAMES = 0.15, 0.45, 1.65, 2.36
+INTRO_TAG1, INTRO_TAG2, INTRO_FADE, INTRO_S = 3.93, 5.32, 6.6, 7.1
 
 
 class Markers:
@@ -146,6 +152,12 @@ class Game(QWidget):
         elif not a.fresh and latest.exists():
             self.set_calibration(latest)
         self.stage = "check"
+        self.intro_t0: float | None = None         # set on the first tick of the intro
+        self.intro_sound = None
+        if not a.no_intro:
+            self.stage = "intro"
+            if not a.autoplay:                     # tests run silent
+                self.intro_sound = load_sound(INTRO_SOUND, self)
         self.after_check = "ready" if self.cal else "cal_ready"
         self.msg = ""
         self.cal_windows: list[tc.WindowResult] = []
@@ -171,6 +183,13 @@ class Game(QWidget):
 
     # ----------------------------------------------------------- loop
     def tick(self):
+        if self.stage == "intro":
+            if self.intro_t0 is None:              # start the sound with the first frame
+                self.intro_t0 = time.monotonic()
+                if self.intro_sound is not None:
+                    self.intro_sound.play()
+            elif time.monotonic() - self.intro_t0 >= INTRO_S:
+                self.end_intro()
         x, ts = self.src.pull()
         if len(x):
             self.raw_csv.writerows([[f"{t:.6f}", *(f"{v:.3f}" for v in row)] for t, row in zip(ts, x)])
@@ -223,6 +242,12 @@ class Game(QWidget):
         self.win_csv.writerow(row)
 
     # ----------------------------------------------------------- stages
+    def end_intro(self):
+        """Leave the intro (at its end or on any key) for the signal check."""
+        if self.intro_sound is not None:
+            self.intro_sound.stop()
+        self.stage = "check"
+
     def start_calibration(self):
         """Calibration part 1: the guided clench step (tc.CLENCH_PHASES), timed in samples."""
         self.round = None
@@ -365,6 +390,8 @@ class Game(QWidget):
         k = e.key()
         if k == Qt.Key.Key_Q:
             self.quit()
+        elif self.stage == "intro":                # any other key skips the intro
+            self.end_intro()
         elif k == Qt.Key.Key_M and self.a.sim:
             self.src.toggle()
             self.mark(f"sim/mode/{self.src.mode}")
@@ -405,7 +432,7 @@ class Game(QWidget):
                 and self.round.s.wall_t > 6:
             self._auto_j = self.round_no                # test the J burst once per round
             self.keyPressEvent(_Key(Qt.Key.Key_J))
-        if st in ("check", "cal_ready", "clench_done", "cal_done", "ready", "result", "cal_failed"):
+        if st in ("intro", "check", "cal_ready", "clench_done", "cal_done", "ready", "result", "cal_failed"):
             if st == "result" and self.round_no >= self.a.max_rounds:
                 self.quit()
                 return
@@ -421,7 +448,9 @@ class Game(QWidget):
         p.fillRect(self.rect(), BG)
         W, H = self.width(), self.height()
         st = self.stage
-        if st == "check":
+        if st == "intro":
+            self.draw_intro(p, W, H)
+        elif st == "check":
             self.draw_check(p, W, H)
         elif st == "cal_ready":
             self.title(p, W, f"CALIBRATION  {tc.CLENCH_S:.0f} + {self.a.cal_s:.0f} S", 0.1 * H, WARN)
@@ -489,6 +518,55 @@ class Game(QWidget):
             self.draw_arena(p, W, H)
         self.art.scanlines(p, QRectF(self.rect()))
         p.end()
+
+    def draw_intro(self, p, W, H):
+        """EE GAMES splash, timed to the intro sound: a flash on the hit, the letters pop in as
+        they are said over a brain-wave trace that spikes with each word, then the slogan."""
+        t = 0.0 if self.intro_t0 is None else time.monotonic() - self.intro_t0
+        px = max(32, 8 * int(W * 0.06 / 8))                  # logo glyph size, a multiple of 8
+        y_logo = 0.36 * H
+        # brain-wave trace behind the logo: flat, with a burst at each spoken word
+        words = (INTRO_HIT, INTRO_E1, INTRO_E2, INTRO_GAMES, INTRO_TAG1, INTRO_TAG2)
+        amp = sum(math.exp(-((t - w) / 0.35) ** 2) if t >= w else 0.0 for w in words)
+        amp += sum(0.25 for w in words if t >= w)            # it never quite goes flat again
+        y0 = y_logo + px * 1.9
+        step = 6
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(int(W / step)):
+            x = i * step
+            v = (math.sin(x * 0.045 + t * 9) + 0.6 * math.sin(x * 0.13 - t * 13)
+                 + 0.35 * math.sin(x * 0.31 + t * 21))
+            y = y0 + amp * 14 * v
+            fade = 1.0 - abs(x - W / 2) / (W / 2)            # strongest in the middle
+            col = QColor(YOU)
+            col.setAlpha(int(40 + 200 * fade * min(1.0, 0.3 + amp)))
+            p.fillRect(QRectF(x, round(y), step - 2, 4), col)
+        # the logo, one glyph at a time, each dropping in with a white flash when it is said
+        logo = (("E", INTRO_E1, YOU), ("E", INTRO_E2, YOU), (" ", 0, FG),
+                *((c, INTRO_GAMES + 0.05 * j, FG) for j, c in enumerate("GAMES")))   # one by one
+        x0 = W / 2 - len(logo) * px / 2
+        for i, (ch, at, col) in enumerate(logo):
+            if ch == " " or t < at:
+                continue
+            age = t - at
+            dy = -px * 0.5 * max(0.0, 1 - age / 0.12)          # drops in over 120 ms
+            c = QColor("#ffffff") if age < 0.08 else col
+            self.art.text(p, QRectF(x0 + i * px, y_logo + dy, px, px * 1.3), ch, px, c)
+        if t >= INTRO_GAMES:                                  # underline grows under the logo
+            k = min(1.0, (t - INTRO_GAMES) / 0.5)
+            p.fillRect(QRectF(W / 2 - k * len(logo) * px / 2, y_logo + px * 1.25,
+                              k * len(logo) * px, 4), WARN)
+        tag = "IT'S ALL..." if t < INTRO_TAG2 else "IT'S ALL... IN YOUR HEAD"
+        if t >= INTRO_TAG1:
+            self.art.text(p, QRectF(0, 0.66 * H, W, 56), tag, 24, WARN)
+        self.line(p, W, "any key to skip", 0.92 * H, 11, MUTED)
+        # the sting: a white flash on the hit; then a fade to black at the end
+        if INTRO_HIT <= t < INTRO_HIT + 0.35:
+            a = 1 - (t - INTRO_HIT) / 0.35
+            p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255, int(200 * a)))
+        if t >= INTRO_FADE:
+            a = min(1.0, (t - INTRO_FADE) / (INTRO_S - INTRO_FADE))
+            p.fillRect(QRectF(0, 0, W, H), QColor(0, 0, 0, int(255 * a)))
 
     def draw_clench(self, p, W, H):
         """Guided clench step: one big instruction per phase with its countdown, what comes next
@@ -925,6 +1003,22 @@ def channel_status(filt: np.ndarray, raw: np.ndarray, fs: float) -> tuple[str, Q
     return "OK" + detail, YOU
 
 
+def load_sound(name: str, parent):
+    """A QSoundEffect for a WAV in assets/, or None if the file or Qt Multimedia is missing
+    (the game then runs silent)."""
+    path = tr.ASSETS / name
+    if not path.exists():
+        return None
+    try:
+        from PyQt6.QtMultimedia import QSoundEffect
+    except ImportError:
+        return None
+    s = QSoundEffect(parent)
+    s.setSource(QUrl.fromLocalFile(str(path)))
+    s.setVolume(0.9)
+    return s
+
+
 def _f(v, nd=5):
     return "" if v is None or (isinstance(v, float) and math.isnan(v)) else f"{v:.{nd}f}"
 
@@ -957,6 +1051,7 @@ def main(argv=None):
     ap.add_argument("--sim", action="store_true", help="simulated 4-channel EEG; M toggles rest/focus")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--no-lsl", action="store_true", help="don't publish the LSL marker stream")
+    ap.add_argument("--no-intro", action="store_true", help="skip the EE GAMES intro (logo + sound)")
     ap.add_argument("--autoplay", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--max-rounds", type=int, default=6, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
