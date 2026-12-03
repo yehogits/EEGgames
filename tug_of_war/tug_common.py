@@ -11,11 +11,22 @@ Pipeline, once every 0.25 s (4 Hz):
     -> band powers by trapezoidal integration:
        theta 4-8, alpha 8-13, beta 13-25, EMG 30-45, total 1-45 Hz
     -> artifact if FLAT (largest ptp < 0.5 uV), BLINK (< 2 clean segments) or EMG (EMG/total > 0.35)
+    -> muscle correction (after a clench calibration): per channel
+       ln beta_clean = ln beta - k * max(0, L_hf - median_hf_rest); beta = mean of the channels
     -> f1 = ln(beta/alpha), f2 = ln(beta/(alpha+theta)), f3 = ln(beta/theta)
     -> z_i = (f_i - mu_i)/sigma_i from a 90 s rest baseline
     -> CI = 0.45 z1 + 0.35 z2 + 0.20 z3 ; EMA tau = 2 s on clean windows only
 Game: player force = clip(CI_smooth, -3, 3); computer force = difficulty + OU wobble
 (tau 4 s, sd ~0.15); rope += 0.07 * (player - computer) * dt; frozen during artifacts.
+
+Muscle meter (in parallel, same 3-s window and 1-s segments, causal):
+    the same raw samples, mean removed only (NOT band-passed) -> Hann + rfft PSD per channel
+    -> L_hf = ln power in a high band with almost no brain signal, chosen from fs (hf_band()):
+       fs >= 250: 70-110 Hz without 97-103 Hz; 180 <= fs < 250 (Ganglion, 200 Hz): 60-95 Hz;
+       fs < 180: 30-45 Hz (weak fallback, with a warning)
+    -> EMG artifact if L_hf > median + 3 * 1.4826 * MAD of the REST calibration on any channel,
+       released only after 1.0 s below the threshold
+    -> muscle = clip((L_hf - median) / (threshold - median), 0, 1), max over channels
 """
 
 from __future__ import annotations
@@ -23,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -60,6 +72,27 @@ ROPE_GAIN = 0.07
 ROUND_S = 60.0
 OU_TAU = 4.0
 OU_SD = 0.15
+
+# ---------------------------------------------------------------- muscle (EMG) meter + beta correction
+BETA_BANDS = {"13-25": BETA, "13-20": (13.0, 20.0)}   # --beta-band; "13-25" is the default
+HF_BAND_FAST = (70.0, 110.0)     # fs >= 250 (minus mains harmonics inside it: 97-103 Hz)
+HF_BAND_200 = (60.0, 95.0)       # 180 <= fs < 250 (Ganglion, 200 Hz)
+HF_BAND_WEAK = EMG               # fs < 180: no room above the EEG band, weak fallback
+HF_MAINS_HALF_WIDTH = 3.0        # Hz removed on each side of a mains harmonic
+MAD_SCALE = 1.4826               # MAD -> SD for a normal distribution
+HF_THRESHOLD_SD = 3.0            # threshold_hf = median + 3 * 1.4826 * MAD (REST)
+HF_MAD_MIN = 0.05                # floor for the MAD of L_hf (ln units)
+HF_HOLD_S = 1.0                  # hysteresis: the gate opens only after 1.0 s below threshold
+MUSCLE_WARN = 0.6                # "relax your face" indicator above this
+K_MAX = 1.5                      # ln beta = a + k * L_hf: k is clamped to [0, K_MAX]
+K_R2_MIN = 0.3                   # below this the fit is not trusted: k = 0 (gate only)
+CLENCH_MIN_RISE_MAD = 2.0        # the clench must raise L_hf by >= 2 MAD, else k = 0
+CLENCH_SETTLE_S = 0.5            # reaction time skipped at the start of a clench / frown phase
+CLENCH_RELEASE_S = 1.0           # release time skipped at the start of a relax phase
+# guided clench step, before REST: 5 s relaxed, 3 x (clench 3 s / relax 3 s), 2 x (frown 3 s / relax 3 s)
+CLENCH_PHASES = ((("relax", 5.0),) + (("clench", 3.0), ("relax", 3.0)) * 3
+                 + (("frown", 3.0), ("relax", 3.0)) * 2)
+CLENCH_S = sum(d for _, d in CLENCH_PHASES)
 # Levels: only the computer's force changes. Your force is clipped to +-FORCE_CLIP (3), so
 # level 1 (computer -3.5) can't be lost and level 10 (computer +3.5) can't be won; the levels
 # in between are evenly spaced (step 7/9 = 0.78).
@@ -81,7 +114,8 @@ MARKER_STREAM = "TugOfWar_Markers"
 WINDOW_FIELDS = ["time", "stage", "round", "theta", "alpha", "beta", "emg_ratio", "ptp",
                  "n_clean_segments", "artifact", "f1", "f2", "f3", "CI", "CI_smooth",
                  "player_force", "computer_force", "rope", "ln_emg", "z_emg", "round_timer",
-                 "z1", "z2", "z3", "z1_smooth", "z2_smooth", "z3_smooth"]
+                 "z1", "z2", "z3", "z1_smooth", "z2_smooth", "z3_smooth",
+                 "beta_raw", "ln_hf_a", "ln_hf_b", "muscle", "hf_gate"]
 ROUND_FIELDS = ["round", "winner", "end_reason", "duration_s", "mean_CI", "mean_CI_smooth",
                 "pct_clean_windows", "difficulty", "level", "level_up", "wall_duration_s", "valid"]
 
@@ -174,9 +208,11 @@ class SimSource:
         self.mode = "focus" if self.mode == "rest" else "rest"
 
     def inject_emg(self, seconds: float = 2.0, rms_uv: float = 10.0):
-        """J key: 2-s broadband muscle burst, white noise band-passed to 20-60 Hz, on all channels."""
+        """J key: 2-s broadband muscle burst on all channels: white noise band-passed to
+        20-120 Hz (or up to 0.95 * Nyquist: 20-95 Hz at 200 Hz), like real EMG."""
         n = int(seconds * self.fs)
-        sos = signal.butter(4, [20.0, 60.0], btype="band", fs=self.fs, output="sos")
+        sos = signal.butter(4, [20.0, min(120.0, 0.95 * self.fs / 2)], btype="band", fs=self.fs,
+                            output="sos")
         b = signal.sosfiltfilt(sos, self.rng.normal(0, 1, (n + 400, self.n_channels)), axis=0)[200:-200]
         b *= rms_uv / b.std(axis=0)
         b *= np.hanning(n)[:, None] ** 0.25          # soft on/off ramps
@@ -218,11 +254,48 @@ class SimSource:
 
 # ---------------------------------------------------------------- processing
 @dataclass
+class HFBand:
+    """High-frequency band of the muscle meter (almost no brain signal up there)."""
+    lo: float
+    hi: float
+    exclude: tuple = ()        # (lo, hi) ranges removed around mains harmonics
+    weak: bool = False         # True for the 30-45 Hz fallback (fs < 180)
+
+    @property
+    def label(self) -> str:
+        s = f"{self.lo:g}-{self.hi:g} Hz"
+        if self.exclude:
+            s += " without " + ", ".join(f"{a:g}-{b:g}" for a, b in self.exclude)
+        return s + (" (WEAK fallback)" if self.weak else "")
+
+
+def hf_band(fs: float, mains: float = NOTCH_HZ) -> HFBand:
+    """Muscle-meter band for a sampling rate. Nothing is hard-coded per device:
+    fs >= 250 -> 70-110 Hz; 180 <= fs < 250 -> 60-95 Hz; fs < 180 -> 30-45 Hz (weak, warns).
+    The top is kept under 0.95 * Nyquist and mains harmonics inside the band are cut out."""
+    nyq = fs / 2.0
+    if fs < 180.0:
+        warnings.warn(f"fs = {fs:g} Hz is too low for a high-frequency muscle band: falling back to "
+                      f"{HF_BAND_WEAK[0]:g}-{HF_BAND_WEAK[1]:g} Hz, which also contains brain signal "
+                      "(weak muscle meter).", RuntimeWarning, stacklevel=2)
+        return HFBand(HF_BAND_WEAK[0], min(HF_BAND_WEAK[1], 0.95 * nyq), (), True)
+    lo, hi = HF_BAND_FAST if fs >= 250.0 else HF_BAND_200
+    hi = min(hi, 0.95 * nyq)
+    cut = []
+    h = mains
+    while mains > 0 and h < hi:
+        if h > lo:
+            cut.append((h - HF_MAINS_HALF_WIDTH, h + HF_MAINS_HALF_WIDTH))
+        h += mains
+    return HFBand(lo, hi, tuple(cut), False)
+
+
+@dataclass
 class WindowResult:
     time: float
     theta: float = float("nan")
     alpha: float = float("nan")
-    beta: float = float("nan")
+    beta: float = float("nan")             # after the muscle correction (= beta_raw without a model)
     emg_ratio: float = float("nan")
     ln_emg: float = float("nan")           # ln(EMG 30-45 Hz band power)
     z_emg: float = float("nan")            # vs REST calibration (NaN until calibrated)
@@ -232,18 +305,82 @@ class WindowResult:
     f1: float = float("nan")
     f2: float = float("nan")
     f3: float = float("nan")
+    beta_raw: float = float("nan")         # beta before the muscle correction (mean of the channels)
+    beta_ch: list = field(default_factory=list)   # uncorrected beta power of each game channel
+    ln_hf: list = field(default_factory=list)     # L_hf of each gate channel (game channels first)
+    muscle: float = float("nan")           # 0-1, max over the gate channels (NaN without a model)
+    hf_over: bool = False                  # L_hf above threshold on some channel, this window
+    hf_gate: bool = False                  # the same with hysteresis (HF_HOLD_S)
 
     @property
     def clean(self) -> bool:
         return self.artifact == ""
 
+    def set_features(self) -> bool:
+        """f1-f3 from theta, alpha and the (corrected) beta. False if a band power is not positive."""
+        if not min(self.theta, self.alpha, self.beta) > 0:
+            self.f1 = self.f2 = self.f3 = float("nan")
+            return False
+        self.f1, self.f2, self.f3 = band_features(self.theta, self.alpha, self.beta)
+        return True
+
+
+def band_features(theta: float, alpha: float, beta: float) -> tuple[float, float, float]:
+    """f1 = ln(beta/alpha), f2 = ln(beta/(alpha+theta)), f3 = ln(beta/theta)."""
+    return math.log(beta / alpha), math.log(beta / (alpha + theta)), math.log(beta / theta)
+
+
+@dataclass
+class MuscleModel:
+    """Per-session muscle model: REST statistics of L_hf (gate) and the slope k of
+    ln beta = a + k * L_hf from the clench step (correction). Lists are per channel:
+    median / mad / threshold for every gate channel, k / a / r2 for the game channels only."""
+    fs: float = 0.0
+    band: list = field(default_factory=list)          # [lo, hi] of the HF band
+    exclude: list = field(default_factory=list)       # [[lo, hi], ...] cut around mains harmonics
+    weak: bool = False
+    gate_channels: list = field(default_factory=list)  # 0-based stream channels, game channels first
+    median: list = field(default_factory=list)
+    mad: list = field(default_factory=list)            # raw MAD (not scaled), floored at HF_MAD_MIN
+    threshold: list = field(default_factory=list)
+    k: list = field(default_factory=list)
+    a: list = field(default_factory=list)
+    r2: list = field(default_factory=list)
+    notes: list = field(default_factory=list)          # why k is 0 or clamped, per channel
+
+    def excess(self, ln_hf) -> list[float]:
+        """max(0, L_hf - median_hf_rest) per gate channel (0 where L_hf is missing)."""
+        return [max(0.0, v - m) if math.isfinite(v) else 0.0 for v, m in zip(ln_hf, self.median)]
+
+    def apply(self, w: WindowResult) -> None:
+        """Fill w.beta (corrected), w.muscle and w.hf_over from w.beta_ch and w.ln_hf."""
+        if len(w.ln_hf) != len(self.median):
+            return
+        ex = self.excess(w.ln_hf)
+        if w.beta_ch:
+            w.beta = float(np.mean([b * math.exp(-k * e) for b, k, e in zip(w.beta_ch, self.k, ex)]))
+        w.muscle = max(min(e / (t - m), 1.0) for e, t, m in zip(ex, self.threshold, self.median))
+        w.hf_over = any(math.isfinite(v) and v > t for v, t in zip(w.ln_hf, self.threshold))
+
+    def matches(self, proc: "Processor") -> bool:
+        """True if the model was made with this processor's gate channels and HF band."""
+        return (list(self.gate_channels) == proc.gate_channels
+                and [float(v) for v in self.band] == [proc.hf.lo, proc.hf.hi])
+
 
 class Processor:
-    """Implements the spec's preprocessing + spectrum. push() raw samples, get WindowResults."""
+    """Implements the spec's preprocessing + spectrum. push() raw samples, get WindowResults.
 
-    def __init__(self, fs: float, channels=DEFAULT_CHANNELS, n_channels: int = 4):
+    channels: the 2 game channels. emg_channels: optional extra channels (for example near the
+    jaw or behind the ears) whose L_hf is only used for the muscle gate. beta_band: (lo, hi) Hz.
+    """
+
+    def __init__(self, fs: float, channels=DEFAULT_CHANNELS, n_channels: int = 4, emg_channels=(),
+                 beta_band=BETA):
         self.fs = float(fs)
         self.channels = list(channels)
+        self.gate_channels = self.channels + [c for c in emg_channels if c not in self.channels]
+        self.beta_band = (float(beta_band[0]), float(beta_band[1]))
         self.n_channels = n_channels
         self.buf_n = int(round(BUFFER_S * self.fs))
         self.filt_n = int(round(FILTER_S * self.fs))
@@ -266,6 +403,14 @@ class Processor:
         self.freqs = np.fft.rfftfreq(self.seg_n, 1 / self.fs)
         self.arrivals: list[tuple[float, int]] = []
         self.emg_baseline: tuple[float, float] | None = None   # (mean, sd) of ln EMG at rest
+        # muscle meter: HF band from fs, model from the calibration, hysteresis state
+        self.hf = hf_band(self.fs)
+        self.hf_mask = (self.freqs >= self.hf.lo) & (self.freqs <= self.hf.hi)
+        for lo, hi in self.hf.exclude:
+            self.hf_mask &= ~((self.freqs >= lo) & (self.freqs <= hi))
+        self.muscle: MuscleModel | None = None
+        self._hf_on = False
+        self._hf_quiet_s = 0.0
 
     # ---- input
     def push(self, x: np.ndarray, ts) -> list[WindowResult]:
@@ -288,7 +433,7 @@ class Processor:
                 self.since_step = 0
                 if len(self.buf) >= self.filt_n:
                     t = float(ts[i - 1]) if np.ndim(ts) else float(ts) - (len(x) - i) / self.fs
-                    out.append(self.compute(self.buf[-self.filt_n:, self.channels], t))
+                    out.append(self.compute(self.buf[-self.filt_n:, self.gate_channels], t))
         return out
 
     def filtered(self, data: np.ndarray) -> np.ndarray:
@@ -296,32 +441,55 @@ class Processor:
         d = data - data.mean(axis=0)
         return signal.sosfiltfilt(self.sos, d, axis=0)
 
+    def psd(self, seg: np.ndarray) -> np.ndarray:
+        """One-sided PSD (uV^2/Hz) of one segment, per channel: Hann window, rfft, density scaling."""
+        X = np.fft.rfft(seg * self.win_hann[:, None], axis=0)
+        p = (np.abs(X) ** 2) / (self.fs * np.sum(self.win_hann ** 2))
+        p[1:-1 if self.seg_n % 2 == 0 else None] *= 2
+        return p
+
+    def hf_power(self, raw_seg: np.ndarray) -> np.ndarray:
+        """Power of each channel in the HF band, from a RAW segment (mean removed only, no
+        band-pass): the muscle meter must see what the 1-45 Hz filter throws away."""
+        p = self.psd(raw_seg - raw_seg.mean(axis=0))
+        return p[self.hf_mask].sum(axis=0) * (self.freqs[1] - self.freqs[0])
+
     # ---- spectrum + artifacts + features
     def compute(self, last5s: np.ndarray, t: float) -> WindowResult:
-        y = self.filtered(last5s)[-self.win_n:]                    # 3-s analysis window
+        """One analysis window. last5s: raw samples of the gate channels (game channels first)."""
+        nf = len(self.channels)
+        y = self.filtered(last5s[:, :nf])[-self.win_n:]            # 3-s analysis window
+        raw = last5s[-self.win_n:]                                 # same samples, not band-passed
         r = WindowResult(time=t)
         r.ptp = float(np.ptp(y, axis=0).max())
-        psds = []
+        psds, hf, hf_all = [], [], []
         for s0 in range(0, self.win_n - self.seg_n + 1, self.hop_n):
+            hf_all.append(self.hf_power(raw[s0:s0 + self.seg_n]))
             seg = y[s0:s0 + self.seg_n]
             ptp = float(np.ptp(seg, axis=0).max())
             if ptp > PTP_BLINK_UV or ptp < PTP_FLAT_UV:
                 continue
-            # PSD: Hann window, rfft, density scaling (one-sided, uV^2/Hz), mean of the 2 channels
-            X = np.fft.rfft(seg * self.win_hann[:, None], axis=0)
-            p = (np.abs(X) ** 2) / (self.fs * np.sum(self.win_hann ** 2))
-            p[1:-1 if self.seg_n % 2 == 0 else None] *= 2
-            psds.append(p.mean(axis=1))
+            psds.append(self.psd(seg))                             # (n_freqs, 2): one column per channel
+            hf.append(hf_all[-1])
         r.n_clean_segments = len(psds)
+        # L_hf from the same segments as the band powers (all segments if none is clean, so the
+        # meter still shows a clench that is strong enough to be rejected as movement)
+        r.ln_hf = [math.log(v) if v > 0 else float("nan") for v in np.mean(hf or hf_all, axis=0)]
         if psds:
-            psd = np.mean(psds, axis=0)
+            psd_ch = np.mean(psds, axis=0)                         # mean over clean segments (Welch-style)
+            psd = psd_ch.mean(axis=1)                              # mean of the 2 channels
             bp = {name: self.band_power(psd, b) for name, b in
-                  (("theta", THETA), ("alpha", ALPHA), ("beta", BETA), ("emg", EMG), ("total", TOTAL))}
-            r.theta, r.alpha, r.beta = bp["theta"], bp["alpha"], bp["beta"]
+                  (("theta", THETA), ("alpha", ALPHA), ("emg", EMG), ("total", TOTAL))}
+            r.beta_ch = [self.band_power(psd_ch[:, c], self.beta_band) for c in range(nf)]
+            r.theta, r.alpha = bp["theta"], bp["alpha"]
+            r.beta = r.beta_raw = float(np.mean(r.beta_ch))
             r.emg_ratio = bp["emg"] / bp["total"] if bp["total"] > 0 else float("nan")
             r.ln_emg = math.log(bp["emg"]) if bp["emg"] > 0 else float("nan")
             if self.emg_baseline is not None and not math.isnan(r.ln_emg):
                 r.z_emg = (r.ln_emg - self.emg_baseline[0]) / self.emg_baseline[1]
+        if self.muscle is not None:
+            self.muscle.apply(r)               # beta -> beta_clean, before it enters any formula
+            r.hf_gate = self._hysteresis(r.hf_over)
         if r.ptp < PTP_FLAT_UV:
             r.artifact = "FLAT"
         elif r.n_clean_segments < MIN_CLEAN_SEGMENTS:
@@ -330,17 +498,54 @@ class Processor:
             r.artifact = "EMG"                         # hard limit
         elif r.z_emg > EMG_Z_MAX:
             r.artifact = "EMG"                         # relative to the REST baseline
-        if r.artifact == "" and min(r.theta, r.alpha, r.beta) > 0:
-            r.f1 = math.log(r.beta / r.alpha)
-            r.f2 = math.log(r.beta / (r.alpha + r.theta))
-            r.f3 = math.log(r.beta / r.theta)
-        elif r.artifact == "":
+        elif r.hf_gate:
+            r.artifact = "EMG"                         # muscle meter (raw HF band), with hysteresis
+        if r.artifact == "" and not r.set_features():
             r.artifact = "FLAT"
         return r
+
+    def _hysteresis(self, over: bool) -> bool:
+        """Muscle gate: on at once, off only after HF_HOLD_S of windows below the threshold."""
+        if over:
+            self._hf_on, self._hf_quiet_s = True, 0.0
+        elif self._hf_on:
+            self._hf_quiet_s += UPDATE_S
+            if self._hf_quiet_s >= HF_HOLD_S - 1e-9:
+                self._hf_on = False
+        return self._hf_on
+
+    def set_muscle(self, model: MuscleModel | None) -> None:
+        """Use (or drop) a muscle model and reset the gate's hysteresis."""
+        self.muscle = model
+        self._hf_on, self._hf_quiet_s = False, 0.0
+
+    def use(self, cal: "Calibration | None") -> bool:
+        """Take the EMG baseline and the muscle model of a calibration (None clears both).
+        Returns False if the calibration has no muscle model for these channels / HF band."""
+        self.emg_baseline = cal.emg_baseline if cal is not None else None
+        model = cal.muscle_model if cal is not None else None
+        ok = model is not None and model.matches(self)
+        self.set_muscle(model if ok else None)
+        return ok
 
     def band_power(self, psd: np.ndarray, band) -> float:
         m = (self.freqs >= band[0]) & (self.freqs <= band[1])
         return float(_trapz(psd[m], self.freqs[m]))
+
+    def segment_features(self, raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Offline, for the clench step: 1-s segments (50 % overlap) of a whole recording.
+        raw: (n, n_gate) raw samples of the gate channels. Returns the segment start times (s),
+        ln beta per game channel (band-passed signal, uncorrected) and L_hf per gate channel."""
+        nf = len(self.channels)
+        y = self.filtered(raw[:, :nf])
+        starts, ln_beta, ln_hf = [], [], []
+        with np.errstate(divide="ignore"):
+            for s0 in range(0, len(raw) - self.seg_n + 1, self.hop_n):
+                p = self.psd(y[s0:s0 + self.seg_n])
+                starts.append(s0 / self.fs)
+                ln_beta.append(np.log([self.band_power(p[:, c], self.beta_band) for c in range(nf)]))
+                ln_hf.append(np.log(self.hf_power(raw[s0:s0 + self.seg_n])))
+        return np.array(starts), np.array(ln_beta), np.array(ln_hf)
 
     # ---- signal check
     def measured_rate(self) -> float:
@@ -351,6 +556,107 @@ class Processor:
 
     def seconds_since_data(self) -> float | None:
         return time.monotonic() - self.arrivals[-1][0] if self.arrivals else None
+
+
+# ---------------------------------------------------------------- clench step
+def clench_phase_at(t: float, phases=CLENCH_PHASES) -> tuple[int, str, float]:
+    """(index, label, seconds left in the phase) at t seconds into the clench step."""
+    t0 = 0.0
+    for i, (label, dur) in enumerate(phases):
+        if t < t0 + dur:
+            return i, label, t0 + dur - t
+        t0 += dur
+    return len(phases) - 1, phases[-1][0], 0.0
+
+
+def clench_labels(starts, phases=CLENCH_PHASES) -> list[str]:
+    """Label of each 1-s segment: 'relax', 'clench', 'frown', or 'mixed' when it overlaps a
+    phase change or the first moments of a phase (reaction / release time)."""
+    labels = []
+    for s in starts:
+        t0, lab = 0.0, "mixed"
+        for i, (name, dur) in enumerate(phases):
+            skip = CLENCH_SETTLE_S if name != "relax" or i == 0 else CLENCH_RELEASE_S
+            if t0 + skip - 1e-9 <= s and s + SEG_S <= t0 + dur + 1e-9:
+                lab = name
+            t0 += dur
+        labels.append(lab)
+    return labels
+
+
+def huber_line(x: np.ndarray, y: np.ndarray, c: float = 1.345, n_iter: int = 30) -> tuple[float, float]:
+    """Robust straight line y = a + k * x (Huber loss, iteratively reweighted least squares:
+    points further than c robust SDs from the line get a smaller weight). Returns (k, a)."""
+    A = np.column_stack([x, np.ones_like(x)])
+    w = np.ones_like(x)
+    k = a = 0.0
+    for _ in range(n_iter):
+        sw = np.sqrt(w)
+        k_new, a_new = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
+        done = abs(k_new - k) < 1e-9 and abs(a_new - a) < 1e-9
+        k, a = float(k_new), float(a_new)
+        if done:
+            break
+        res = y - (a + k * x)
+        scale = max(MAD_SCALE * float(np.median(np.abs(res - np.median(res)))), 1e-9)
+        w = np.minimum(1.0, c * scale / np.maximum(np.abs(res), 1e-12))
+    return k, a
+
+
+def fit_clench(starts, ln_beta, ln_hf, phases=CLENCH_PHASES) -> dict:
+    """Per game channel: robust fit (Huber) ln beta = a + k * L_hf over the clench step
+    (relaxed, clench and frown segments; segments that straddle a phase change are left out,
+    because ln beta against L_hf is curved for half-contracted muscle and they flatten the line:
+    k would then under-correct a full clench).
+
+    k is clamped to [0, K_MAX]. k = 0 (gate only), with the reason in 'notes', when the fit has
+    R^2 < K_R2_MIN or the clench did not raise L_hf by CLENCH_MIN_RISE_MAD x MAD of the relaxed
+    segments. Returns lists per game channel: k, a, r2, slope (before clamping), rise, notes."""
+    labels = np.array(clench_labels(starts, phases))
+    relaxed, active = labels == "relax", np.isin(labels, ("clench", "frown"))
+    out = dict(k=[], a=[], r2=[], slope=[], rise=[], notes=[], n_segments=int(len(labels)))
+    for c in range(ln_beta.shape[1]):
+        x, y = ln_hf[:, c], ln_beta[:, c]
+        ok = np.isfinite(x) & np.isfinite(y) & (relaxed | active)
+        k = a = r2 = slope = rise = 0.0
+        note = ""
+        if (ok & relaxed).sum() < 5 or (ok & active).sum() < 5:
+            note = "too few usable segments in the clench step"
+        else:
+            med = float(np.median(x[ok & relaxed]))
+            mad = max(float(np.median(np.abs(x[ok & relaxed] - med))), HF_MAD_MIN)
+            rise = float(np.median(x[ok & active]) - med)
+            slope, a = huber_line(x[ok], y[ok])
+            res = y[ok] - (a + slope * x[ok])
+            tot = float(np.sum((y[ok] - y[ok].mean()) ** 2))
+            r2 = 1.0 - float(np.sum(res ** 2)) / tot if tot > 0 else 0.0
+            if rise < CLENCH_MIN_RISE_MAD * mad:
+                note = (f"clench raised L_hf by only {rise:.2f} (< {CLENCH_MIN_RISE_MAD:g} x MAD = "
+                        f"{CLENCH_MIN_RISE_MAD * mad:.2f})")
+            elif r2 < K_R2_MIN:
+                note = f"fit R2 {r2:.2f} < {K_R2_MIN:g}"
+            else:
+                k = min(max(slope, 0.0), K_MAX)
+                if k != slope:
+                    note = f"slope {slope:.2f} clamped to {k:.2f}"
+        if note and k == 0.0:
+            note += ": k = 0 (gate only, no beta correction)"
+        for key, v in (("k", k), ("a", a), ("r2", r2), ("slope", slope), ("rise", rise), ("notes", note)):
+            out[key].append(v)
+    return out
+
+
+def calibrate_offline(proc: Processor, clench_raw: np.ndarray, rest_raw: np.ndarray,
+                      phases=CLENCH_PHASES) -> "Calibration":
+    """Whole calibration without the GUI (tests, clench_test.py): clench step, then REST.
+    Both arrays hold raw samples of all stream channels, recorded one after the other."""
+    proc.use(None)
+    clench = fit_clench(*proc.segment_features(clench_raw[:, proc.gate_channels]), phases)
+    proc.push(clench_raw, 0.0)
+    windows = proc.push(rest_raw, len(rest_raw) / proc.fs)
+    cal = Calibration.from_windows(windows, proc.channels, clench, proc)
+    proc.use(cal)
+    return cal
 
 
 # ---------------------------------------------------------------- calibration + CI
@@ -365,15 +671,22 @@ class Calibration:
     emg_mu: float | None = None      # mean of ln(EMG 30-45 Hz power) at rest
     emg_sd: float | None = None      # its SD (ddof=1, floor 0.001)
     n_emg_rejected: int = 0          # calibration windows dropped by the z_EMG > 2.5 gate
+    muscle: dict | None = None       # MuscleModel as a dict (None: old file, or no HF data)
+    n_hf_rejected: int = 0           # calibration windows dropped by the muscle (HF) gate
+    beta_band: list = field(default_factory=lambda: list(BETA))
 
     @classmethod
-    def from_windows(cls, windows: list[WindowResult], channels) -> "Calibration":
+    def from_windows(cls, windows: list[WindowResult], channels, clench: dict | None = None,
+                     proc: Processor | None = None) -> "Calibration":
+        """REST baseline. With proc (and optionally the clench fit from fit_clench()) it also
+        builds the muscle model: median / MAD / threshold of L_hf from the clean REST windows and
+        k from the clench step; beta is then corrected before mu and sigma are computed."""
+        fail = ("Only {} clean windows out of {} (need {}). "
+                "Check electrode contact and gel, relax your face and jaw, and calibrate again.")
         # pass 1: EMG baseline from windows that pass FLAT / BLINK / emg_ratio (no z gate yet)
         passed = [w for w in windows if w.clean and not math.isnan(w.ln_emg)]
         if len(passed) < CAL_MIN_CLEAN:
-            raise RuntimeError(
-                f"Only {len(passed)} clean windows out of {len(windows)} (need {CAL_MIN_CLEAN}). "
-                "Check electrode contact and gel, relax your face and jaw, and calibrate again.")
+            raise RuntimeError(fail.format(len(passed), len(windows), CAL_MIN_CLEAN))
         e = np.array([w.ln_emg for w in passed])
         emg_mu, emg_sd = float(e.mean()), float(max(e.std(ddof=1), SIGMA_MIN))
         # pass 2: apply the baseline-relative EMG gate to the calibration windows too
@@ -385,19 +698,50 @@ class Calibration:
             else:
                 clean.append(w)
         if len(clean) < CAL_MIN_CLEAN:
-            raise RuntimeError(
-                f"Only {len(clean)} clean windows out of {len(windows)} (need {CAL_MIN_CLEAN}). "
-                "Check electrode contact and gel, relax your face and jaw, and calibrate again.")
+            raise RuntimeError(fail.format(len(clean), len(windows), CAL_MIN_CLEAN))
+        # pass 3: muscle model. L_hf statistics of the clean REST windows, then the muscle gate
+        # and the beta correction are applied to these windows before mu / sigma
+        model, n_before = None, len(clean)
+        if proc is not None and all(len(w.ln_hf) == len(proc.gate_channels) for w in clean):
+            H = np.array([w.ln_hf for w in clean], dtype=float)
+            med = np.nanmedian(H, axis=0)
+            mad = np.maximum(np.nanmedian(np.abs(H - med), axis=0), HF_MAD_MIN)
+            nf = len(proc.channels)
+            model = MuscleModel(
+                fs=proc.fs, band=[proc.hf.lo, proc.hf.hi], exclude=[list(r) for r in proc.hf.exclude],
+                weak=proc.hf.weak, gate_channels=list(proc.gate_channels), median=med.tolist(),
+                mad=mad.tolist(), threshold=(med + HF_THRESHOLD_SD * MAD_SCALE * mad).tolist(),
+                k=list(clench["k"]) if clench else [0.0] * nf,
+                a=list(clench["a"]) if clench else [0.0] * nf,
+                r2=list(clench["r2"]) if clench else [0.0] * nf,
+                notes=list(clench["notes"]) if clench else
+                ["no clench step: k = 0 (gate only, no beta correction)"] * nf)
+            kept = []
+            for w in clean:
+                model.apply(w)
+                if w.hf_over:
+                    w.artifact = "EMG"
+                elif w.set_features():
+                    kept.append(w)
+            clean = kept
+            if len(clean) < CAL_MIN_CLEAN:
+                raise RuntimeError(fail.format(len(clean), len(windows), CAL_MIN_CLEAN))
         F = np.array([[w.f1, w.f2, w.f3] for w in clean])
         mu = F.mean(axis=0)
         sd = np.maximum(F.std(axis=0, ddof=1), SIGMA_MIN)
         return cls(mu=mu.tolist(), sigma=sd.tolist(), n_clean=len(clean), n_windows=len(windows),
                    channels=list(channels), created=time.strftime("%Y-%m-%d %H:%M:%S"),
-                   emg_mu=emg_mu, emg_sd=emg_sd, n_emg_rejected=len(passed) - len(clean))
+                   emg_mu=emg_mu, emg_sd=emg_sd, n_emg_rejected=len(passed) - n_before,
+                   muscle=asdict(model) if model else None, n_hf_rejected=n_before - len(clean),
+                   beta_band=list(proc.beta_band) if proc else list(BETA))
 
     @property
     def emg_baseline(self) -> tuple[float, float] | None:
         return None if self.emg_mu is None else (self.emg_mu, self.emg_sd)
+
+    @property
+    def muscle_model(self) -> MuscleModel | None:
+        return None if self.muscle is None else MuscleModel(**self.muscle)
 
     def z(self, w: WindowResult) -> list[float]:
         """[z1, z2, z3]: f1-f3 z-scored against the rest baseline."""
@@ -405,6 +749,14 @@ class Calibration:
 
     def ci(self, w: WindowResult) -> float:
         return sum(wt * zi for wt, zi in zip(WEIGHTS, self.z(w)))
+
+    def ci_bands(self, theta: float, alpha: float, beta: float) -> float:
+        """CI straight from band powers, whatever the artifact flag says (NaN if a power is not
+        positive). Used to compare corrected (w.beta) and uncorrected (w.beta_raw) focus."""
+        if not min(theta, alpha, beta) > 0:
+            return float("nan")
+        f = band_features(theta, alpha, beta)
+        return sum(wt * (fi - m) / s for wt, fi, m, s in zip(WEIGHTS, f, self.mu, self.sigma))
 
     def save(self, path):
         with open(path, "w") as f:
