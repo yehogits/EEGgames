@@ -112,6 +112,18 @@ drawing means:
   baseline is not recorded while something moves on screen;
 * the three plots are unchanged apart from colours.
 
+### Intro
+
+![EE GAMES intro](images/screen_intro.png)
+
+The game opens with a 6.5-second **EE GAMES** splash, a sound logo in the spirit of a sports-game
+intro: a deep wind gust, a trailer voice ("E. E. GAMES. It's all... in the brain."), and a second
+gust to close. The letters pop in as they are said, over a brain-wave line that spikes with each word.
+Any key skips it (Q still quits), `--no-intro` turns it off. The sound is
+`assets/ee-games-intro.wav`, played with Qt Multimedia (part of PyQt6); if the file or an
+audio device is missing the intro just runs silent. The EEG is already streaming and being
+logged during the intro.
+
 Drawing helpers are in `tug_retro.py`, assets and their credits in `assets/`. If `assets/` is missing
 the game still runs with plain blocks and the default font.
 
@@ -231,6 +243,7 @@ LabRecorder, the XDF contains the same EEG plus the `TugOfWar_Markers` stream.
 | `--beta-band` | 13-25 | beta band in Hz: `13-25` or `13-20` |
 | `--sim` | off | simulated EEG; M toggles rest/focus, J injects a 2 s EMG burst |
 | `--no-lsl` | off | no LSL marker stream |
+| `--no-intro` | off | skip the EE GAMES intro (logo + sound) |
 
 Tested in the cloud with the `--sim` generator and with a simulated `obci_eeg1` LSL stream
 (4 channels, 200 Hz, one channel flat), including the "no data" warning when the stream stops,
