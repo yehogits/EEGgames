@@ -116,9 +116,9 @@ drawing means:
 
 ![EE GAMES intro](images/screen_intro.png)
 
-The game opens with a 7-second **EE GAMES** splash, a sound logo in the spirit of a sports-game
-intro: an impact sting, a whispered "E. E. Games", then a trailer voice: "It's all... in your
-head." The letters pop in as they are said, over a brain-wave line that spikes with each word.
+The game opens with a 6.5-second **EE GAMES** splash, a sound logo in the spirit of a sports-game
+intro: a deep wind gust, a trailer voice ("E. E. GAMES. It's all... in the brain."), and a second
+gust to close. The letters pop in as they are said, over a brain-wave line that spikes with each word.
 Any key skips it (Q still quits), `--no-intro` turns it off. The sound is
 `assets/ee-games-intro.wav`, played with Qt Multimedia (part of PyQt6); if the file or an
 audio device is missing the intro just runs silent. The EEG is already streaming and being

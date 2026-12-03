@@ -57,11 +57,11 @@ CLENCH_PROMPT = {"relax": ("RELAX YOUR FACE", "jaw loose, forehead smooth", YOU)
 CLENCH_NEXT = {"clench": "clench your jaw", "frown": "frown", "switch": "switch to frowning"}
 PLOT_S = 30.0
 # EE GAMES intro: the sound (assets/ee-games-intro.wav) and when each part of the logo appears
-# on it, in seconds from the start: the hit of the sting, "E.", "E.", "GAMES", "It's all...",
-# "...in your head", then the fade out
+# on it, in seconds from the start: the peak of the opening wind, "E.", "E.", "GAMES",
+# "It's all...", "...in the brain", then the fade out under the closing wind
 INTRO_SOUND = "ee-games-intro.wav"
-INTRO_HIT, INTRO_E1, INTRO_E2, INTRO_GAMES = 0.15, 0.45, 1.65, 2.36
-INTRO_TAG1, INTRO_TAG2, INTRO_FADE, INTRO_S = 3.93, 5.32, 6.6, 7.1
+INTRO_HIT, INTRO_E1, INTRO_E2, INTRO_GAMES = 0.6, 0.67, 1.07, 1.49
+INTRO_TAG1, INTRO_TAG2, INTRO_FADE, INTRO_S = 2.79, 4.13, 5.9, 6.5
 
 
 class Markers:
@@ -520,7 +520,7 @@ class Game(QWidget):
         p.end()
 
     def draw_intro(self, p, W, H):
-        """EE GAMES splash, timed to the intro sound: a flash on the hit, the letters pop in as
+        """EE GAMES splash, timed to the intro sound: a flash on the wind peak, the letters pop in as
         they are said over a brain-wave trace that spikes with each word, then the slogan."""
         t = 0.0 if self.intro_t0 is None else time.monotonic() - self.intro_t0
         px = max(32, 8 * int(W * 0.06 / 8))                  # logo glyph size, a multiple of 8
@@ -543,24 +543,25 @@ class Game(QWidget):
             p.fillRect(QRectF(x, round(y), step - 2, 4), col)
         # the logo, one glyph at a time, each dropping in with a white flash when it is said
         logo = (("E", INTRO_E1, YOU), ("E", INTRO_E2, YOU), (" ", 0, FG),
-                *((c, INTRO_GAMES + 0.05 * j, FG) for j, c in enumerate("GAMES")))   # one by one
-        x0 = W / 2 - len(logo) * px / 2
+                *((c, INTRO_GAMES + 0.04 * j, FG) for j, c in enumerate("GAMES")))   # one by one
+        adv = [px * (0.5 if ch == " " else 1.0) for ch, _, _ in logo]   # a half-width space
+        width = sum(adv)
+        x0 = W / 2 - width / 2
         for i, (ch, at, col) in enumerate(logo):
             if ch == " " or t < at:
                 continue
             age = t - at
             dy = -px * 0.5 * max(0.0, 1 - age / 0.12)          # drops in over 120 ms
             c = QColor("#ffffff") if age < 0.08 else col
-            self.art.text(p, QRectF(x0 + i * px, y_logo + dy, px, px * 1.3), ch, px, c)
+            self.art.text(p, QRectF(x0 + sum(adv[:i]), y_logo + dy, px, px * 1.3), ch, px, c)
         if t >= INTRO_GAMES:                                  # underline grows under the logo
             k = min(1.0, (t - INTRO_GAMES) / 0.5)
-            p.fillRect(QRectF(W / 2 - k * len(logo) * px / 2, y_logo + px * 1.25,
-                              k * len(logo) * px, 4), WARN)
-        tag = "IT'S ALL..." if t < INTRO_TAG2 else "IT'S ALL... IN YOUR HEAD"
+            p.fillRect(QRectF(W / 2 - k * width / 2, y_logo + px * 1.25, k * width, 4), WARN)
+        tag = "IT'S ALL..." if t < INTRO_TAG2 else "IT'S ALL... IN THE BRAIN"
         if t >= INTRO_TAG1:
             self.art.text(p, QRectF(0, 0.66 * H, W, 56), tag, 24, WARN)
         self.line(p, W, "any key to skip", 0.92 * H, 11, MUTED)
-        # the sting: a white flash on the hit; then a fade to black at the end
+        # a white flash at the peak of the wind; then a fade to black at the end
         if INTRO_HIT <= t < INTRO_HIT + 0.35:
             a = 1 - (t - INTRO_HIT) / 0.35
             p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255, int(200 * a)))
