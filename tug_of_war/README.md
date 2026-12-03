@@ -53,11 +53,15 @@ to pull the rope. Three things now prevent that:
   `tug_common.py`): fs ≥ 250 → 70–110 Hz without 97–103 Hz (100 Hz mains harmonic);
   180 ≤ fs < 250 (Ganglion, 200 Hz) → **60–95 Hz**; fs < 180 → 30–45 Hz with a printed warning (weak).
   The old 30–45 Hz gates are still there, but they sit after the band-pass and barely see muscle.
-* **Clench step in the calibration** (35 s, before the 90 s rest, every calibration): 5 s relaxed,
-  3 × (clench jaw 3 s / relax 3 s), 2 × (frown 3 s / relax 3 s), guided on screen. From it, per
+* **Clench step in the calibration** (57 s, every calibration), guided on screen in two parts:
+  6 s relaxed, part 1 = 3 × (clench jaw 5 s / relax 4 s), then a 6 s **switch** screen announcing
+  the change of task (face relaxed; left out of the fit), part 2 = 2 × (frown 5 s / relax 4 s).
+  While relaxing, the screen says what comes next ("next: clench your jaw (2 of 3)"). When it is
+  over the game **stops** on a summary of the muscle model and waits for SPACE before the 90 s
+  rest, so the two parts don't run into each other (B there starts the calibration over). From it, per
   channel, a robust (Huber) fit ln β = a + k·L_hf on 1 s segments; k is clamped to 0–1.5 and set to
   0 (gate only, reason shown and printed) if R² < 0.3 or the clench raised L_hf by less than 2 × MAD.
-  The rest median and MAD of L_hf come from the clean windows of the 90 s rest (the 3 s relax
+  The rest median and MAD of L_hf come from the clean windows of the 90 s rest (the 4 s relax
   phases are too short for 3 s windows); threshold = median + 3·1.4826·MAD. All of it is saved in
   the calibration JSON under `muscle`.
 * **Correction, then gate.** β is corrected before it enters f1–f3, in calibration and online:
@@ -157,8 +161,9 @@ M during a round to watch your force rise. Press **J** to inject a 2-second musc
 4. **Signal check** (first screen): you should see "Receiving 'obci_eeg1': 200 samples/s" in green
    and live traces for all 4 channels. The two used by the game are highlighted, and each should say OK.
    Test it: blink 3 times (the game-window line turns BLINK), clench your jaw (EMG), then relax (clean).
-5. SPACE → calibration instructions → SPACE → 35 s clench step (follow the screen), then 90 s of rest. If fewer than 60 windows are clean, it
-   asks you to check the electrodes and calibrate again.
+5. SPACE → calibration instructions → SPACE → 57 s clench step (follow the screen: jaw ×3, a switch
+   screen, frown ×2) → the game stops → SPACE when you are ready → 90 s of rest. If fewer than 60
+   windows are clean, it asks you to check the electrodes and calibrate again.
 6. SPACE starts each round. Keys: **SPACE** start, **B** recalibrate, **L** load calibration, **Up/Down** level, **C** signal check (between rounds),
    **Q** quit.
 
