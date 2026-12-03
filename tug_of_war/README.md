@@ -42,6 +42,52 @@ dropped before μ/σ of f1–f3 are computed (and the 60-clean-window minimum is
 Calibration files from v2 have no EMG baseline: the game then uses only the 0.35 limit and
 asks you to recalibrate (B).
 
+## Muscle (clench) handling
+
+Jaw clenching and frowning add broadband EMG that reaches the beta band, so tensing the face used
+to pull the rope. Three things now prevent that:
+
+* **Muscle meter on the raw signal.** In parallel to the 1–45 Hz path, the same 3 s window is taken
+  with only its mean removed (no band-pass), and `L_hf` = ln power in a high band with almost no
+  brain signal is computed per channel. The band follows the sampling rate (`hf_band()` in
+  `tug_common.py`): fs ≥ 250 → 70–110 Hz without 97–103 Hz (100 Hz mains harmonic);
+  180 ≤ fs < 250 (Ganglion, 200 Hz) → **60–95 Hz**; fs < 180 → 30–45 Hz with a printed warning (weak).
+  The old 30–45 Hz gates are still there, but they sit after the band-pass and barely see muscle.
+* **Clench step in the calibration** (35 s, before the 90 s rest, every calibration): 5 s relaxed,
+  3 × (clench jaw 3 s / relax 3 s), 2 × (frown 3 s / relax 3 s), guided on screen. From it, per
+  channel, a robust (Huber) fit ln β = a + k·L_hf on 1 s segments; k is clamped to 0–1.5 and set to
+  0 (gate only, reason shown and printed) if R² < 0.3 or the clench raised L_hf by less than 2 × MAD.
+  The rest median and MAD of L_hf come from the clean windows of the 90 s rest (the 3 s relax
+  phases are too short for 3 s windows); threshold = median + 3·1.4826·MAD. All of it is saved in
+  the calibration JSON under `muscle`.
+* **Correction, then gate.** β is corrected before it enters f1–f3, in calibration and online:
+  ln β_clean = ln β − k·max(0, L_hf − median), per channel. A window is EMG (rope and timer frozen,
+  as before) when L_hf is above threshold on any channel, and the gate opens only after 1.0 s below it.
+
+The player sees a small **face** meter under the scene (`muscle`, 0–1 = how far L_hf is from the
+rest median to the threshold) and a **RELAX YOUR FACE** banner above 0.6, before the rope freezes.
+`windows.csv` has new columns: `beta_raw` (before correction; `beta` is corrected), `ln_hf_a`,
+`ln_hf_b`, `muscle`, `hf_gate`. Old calibration files still load: the game then runs as before
+(no muscle gate or correction) and asks you to recalibrate.
+
+Options: `--emg-channels N ...` adds channels used only for the gate (for example electrodes near
+the jaw or behind the ears); `--beta-band 13-20` narrows beta (default `13-25`).
+
+### Clench test
+
+```bash
+$PY clench_test.py            # live: 30 s rest / 3 × (10 s clench, 10 s relax) / 30 s mental task
+$PY clench_test.py --sim --fast               # without a headset
+$PY clench_test.py --session sessions/clench_test_<time>     # re-analyse a recording
+$PY clench_test.py --xdf file.xdf             # LabRecorder file (needs pyxdf)
+$PY test_muscle.py            # synthetic unit tests at 200 and 256 Hz
+```
+
+Calibrate in the game first; the live test uses `sessions/calibration_latest.json`. It reports, for
+the uncorrected index, the corrected index and the index as the game uses it (corrected + gate):
+focus in clench − rest (target about 0), task − rest (should stay above 0) and Spearman r between
+focus and L_hf (target |r| < 0.1).
+
 ## Look
 
 The window is drawn like an old arcade game: forest arena, pixel characters, a top bar with the two
@@ -69,6 +115,8 @@ the game still runs with plain blocks and the default font.
 | `tug_retro.py` | Pixel-art drawing helpers: sprites, pixel font, panels, forest, rope (no game logic) |
 | `tug_common.py` | Signal processing, CI, calibration, rope/computer logic, `--sim` generator (no GUI) |
 | `tug_analyze.py` | Session summary (`summary.txt` + `summary.png`); `--demo` simulates a session |
+| `clench_test.py` | Clench test: does tensing the face still raise the index? (live, `--sim`, or a recording) |
+| `test_muscle.py` | Unit tests of the muscle meter, clench calibration and correction (synthetic signals) |
 
 ## Setup on Ubuntu (copy-paste)
 
@@ -87,7 +135,7 @@ $PY tug_game.py --sim
 
 Press **M** to switch the simulated brain between rest and focus. Calibrate in rest, then press
 M during a round to watch your force rise. Press **J** to inject a 2-second muscle burst
-(20–60 Hz): the window turns EMG, the rope freezes and the round timer pauses.
+(20–95 Hz): the window turns EMG, the rope freezes and the round timer pauses.
 
 ### Play with the Ganglion
 
@@ -105,7 +153,7 @@ M during a round to watch your force rise. Press **J** to inject a 2-second musc
 4. **Signal check** (first screen): you should see "Receiving 'obci_eeg1': 200 samples/s" in green
    and live traces for all 4 channels. The two used by the game are highlighted, and each should say OK.
    Test it: blink 3 times (the game-window line turns BLINK), clench your jaw (EMG), then relax (clean).
-5. SPACE → calibration instructions → SPACE → 90 s of rest. If fewer than 60 windows are clean, it
+5. SPACE → calibration instructions → SPACE → 35 s clench step (follow the screen), then 90 s of rest. If fewer than 60 windows are clean, it
    asks you to check the electrodes and calibrate again.
 6. SPACE starts each round. Keys: **SPACE** start, **B** recalibrate, **L** load calibration, **Up/Down** level, **C** signal check (between rounds),
    **Q** quit.
@@ -170,6 +218,8 @@ LabRecorder, the XDF contains the same EEG plus the `TugOfWar_Markers` stream.
 | `--calibration FILE` | latest | load a specific saved calibration |
 | `--fresh` | off | don't auto-load `sessions/calibration_latest.json` |
 | `--start-level N` | 1 | level to start at, 1–10 (Up/Down in game) |
+| `--emg-channels N ...` | none | extra channels (1-based) used only for the muscle gate |
+| `--beta-band` | 13-25 | beta band in Hz: `13-25` or `13-20` |
 | `--sim` | off | simulated EEG; M toggles rest/focus, J injects a 2 s EMG burst |
 | `--no-lsl` | off | no LSL marker stream |
 
@@ -177,4 +227,6 @@ Tested in the cloud with the `--sim` generator and with a simulated `obci_eeg1` 
 (4 channels, 200 Hz, one channel flat), including the "no data" warning when the stream stops,
 the J burst (caught by z_EMG while the 0.35 ratio alone missed it), the paused timer and
 invalid-round marking.
+The muscle meter, clench step and clench test were tested the same way (synthetic signals and
+`--sim`), not with real EMG.
 Not yet tested with a real Ganglion.

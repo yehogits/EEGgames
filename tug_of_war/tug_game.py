@@ -1,12 +1,12 @@
 """EEG Tug-of-War against the computer.
 
 Your concentration index (CI) from 2 forehead EEG channels sets how hard you pull.
-Stages: signal check -> 90 s rest calibration -> rounds of up to 60 s.
+Stages: signal check -> calibration (35 s guided clench step, then 90 s rest) -> rounds of up to 60 s.
 
 Keys:  SPACE start / continue    B recalibrate    Q quit
        C signal check (between rounds)    L load a saved calibration
        Up / Down  level up / down (between rounds; levels 1-10)
-       --sim only: M toggle rest/focus, J inject a 2-s EMG burst (20-60 Hz)
+       --sim only: M toggle rest/focus, J inject a 2-s EMG burst (20-95 Hz)
 
 Every session folder gets raw_eeg.csv (all raw LSL samples + timestamps), events.csv
 (markers on the same clock), windows.csv, rounds.csv and calibration.json.
@@ -43,9 +43,14 @@ COMPONENTS = (("z1 β/α", QColor("#5fb3f5")),
               ("z3 β/θ", QColor("#f06fb0")))
 BANDS = (("θ theta 4-8", QColor("#7ec8e3")),
          ("α alpha 8-13", QColor("#aed581")),
-         ("β beta 13-25", QColor("#e57373")))
+         ("β beta", QColor("#e57373")))       # the band (--beta-band) is added to the legend when drawn
 ART_COLOR = {"BLINK": WARN, "EMG": QColor("#c77dff"), "FLAT": BAD}
 ART_MSG = {"BLINK": "blink / movement", "EMG": "relax face & jaw", "FLAT": "flat signal: check electrodes"}
+MUSCLE_COLOR = ART_COLOR["EMG"]
+# guided clench step: what the player is asked to do in each kind of phase
+CLENCH_PROMPT = {"relax": ("RELAX YOUR FACE", "jaw loose, forehead smooth", YOU),
+                 "clench": ("CLENCH YOUR JAW", "bite hard and hold", MUSCLE_COLOR),
+                 "frown": ("FROWN", "squeeze your forehead and eyebrows, and hold", MUSCLE_COLOR)}
 PLOT_S = 30.0
 
 
@@ -97,9 +102,18 @@ class Game(QWidget):
         if bad:
             raise SystemExit(f"Channel(s) {bad} not in stream {self.src.name} "
                              f"({self.src.n_channels} channels)")
-        self.proc = tc.Processor(self.src.fs, self.channels, self.src.n_channels)
+        self.emg_channels = [c - 1 for c in a.emg_channels]
+        bad = [c + 1 for c in self.emg_channels if not 0 <= c < self.src.n_channels]
+        if bad:
+            raise SystemExit(f"--emg-channels {bad} not in stream {self.src.name} "
+                             f"({self.src.n_channels} channels)")
+        self.proc = tc.Processor(self.src.fs, self.channels, self.src.n_channels, self.emg_channels,
+                                 tc.BETA_BANDS[a.beta_band])
         print(f"EEG: {self.src.name}, {self.src.fs:.0f} Hz, {self.src.n_channels} ch, "
-              f"using channels {a.channels}")
+              f"using channels {a.channels}, beta {a.beta_band} Hz")
+        hf = self.proc.hf
+        print(("WARNING: " if hf.weak else "") + f"Muscle meter: raw signal, {hf.label}, gate channels "
+              f"{[c + 1 for c in self.proc.gate_channels]}")
 
         # session files
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -132,6 +146,10 @@ class Game(QWidget):
         self.msg = ""
         self.cal_windows: list[tc.WindowResult] = []
         self.cal_t0 = 0.0
+        self.clench_raw: list[np.ndarray] = []     # raw samples of the guided clench step
+        self.clench_n = 0                          # samples collected so far in that step
+        self.clench_phase = -1
+        self.clench_fit: dict | None = None
         self.round: tc.TugRound | None = None
         self.round_no = 0
         self.level = max(1, min(tc.N_LEVELS, a.start_level))
@@ -156,9 +174,14 @@ class Game(QWidget):
                 self.raw_f.flush()
                 self.win_f.flush()
                 self._raw_flush = time.monotonic()
+        if self.stage == "clench" and len(x):
+            self.clench_raw.append(x)
+            self.clench_n += len(x)
         for w in self.proc.push(x, ts):
             self.last_w = w
             self.handle_window(w)
+        if self.stage == "clench":
+            self.step_clench()
         if self.stage == "cal" and time.monotonic() - self.cal_t0 >= self.a.cal_s:
             self.finish_calibration()
         if self.a.autoplay:
@@ -170,7 +193,9 @@ class Game(QWidget):
                    theta=_f(w.theta), alpha=_f(w.alpha), beta=_f(w.beta), emg_ratio=_f(w.emg_ratio),
                    ptp=_f(w.ptp, 2), n_clean_segments=w.n_clean_segments, artifact=w.artifact or "none",
                    f1=_f(w.f1), f2=_f(w.f2), f3=_f(w.f3), CI="", CI_smooth="", player_force="",
-                   computer_force="", rope="", ln_emg=_f(w.ln_emg), z_emg=_f(w.z_emg, 3), round_timer="")
+                   computer_force="", rope="", ln_emg=_f(w.ln_emg), z_emg=_f(w.z_emg, 3), round_timer="",
+                   beta_raw=_f(w.beta_raw), muscle=_f(w.muscle, 3), hf_gate=int(w.hf_gate),
+                   **{f"ln_hf_{n}": _f(v) for n, v in zip("ab", w.ln_hf)})
         if self.stage == "cal":
             self.cal_windows.append(w)
         elif self.stage == "play" and self.round is not None:
@@ -195,24 +220,52 @@ class Game(QWidget):
 
     # ----------------------------------------------------------- stages
     def start_calibration(self):
+        """Calibration part 1: the guided clench step (tc.CLENCH_PHASES), timed in samples."""
         self.round = None
+        self.proc.use(None)                # new EMG baseline and muscle model come from this calibration
+        self.clench_raw, self.clench_n, self.clench_phase, self.clench_fit = [], 0, -1, None
+        self.stage = "clench"
+        self.mark("calibration/start")
+        self.mark("clench_cal/start")
+
+    def step_clench(self):
+        """Advance the clench step by the samples received so far; fit k when it is over."""
+        t = self.clench_n / self.src.fs
+        if t >= tc.CLENCH_S:
+            raw = np.vstack(self.clench_raw)[:int(round(tc.CLENCH_S * self.src.fs)), self.proc.gate_channels]
+            self.clench_fit = fit = tc.fit_clench(*self.proc.segment_features(raw))
+            self.clench_raw = []
+            self.mark("clench_cal/end/k=" + ",".join(f"{k:.2f}" for k in fit["k"])
+                      + "/r2=" + ",".join(f"{r:.2f}" for r in fit["r2"]))
+            for ch, note in zip(self.channels, fit["notes"]):
+                if note:
+                    print(f"Clench step, channel {ch + 1}: {note}")
+            self.start_rest()
+            return
+        i, label, _ = tc.clench_phase_at(t)
+        if i != self.clench_phase:
+            self.clench_phase = i
+            self.mark(f"clench_cal/phase/{i + 1}/{label}")
+            if self.a.sim and label != "relax":       # the simulated player clenches by itself
+                self.src.inject_emg(tc.CLENCH_PHASES[i][1], rms_uv=25.0)
+
+    def start_rest(self):
+        """Calibration part 2: the REST baseline."""
         self.cal_windows = []
-        self.proc.emg_baseline = None      # the new baseline is measured during this rest period
         self.cal_t0 = time.monotonic()
         self.stage = "cal"
-        self.mark("calibration/start")
+        self.mark("calibration/rest/start")
 
     def finish_calibration(self):
         try:
-            cal = tc.Calibration.from_windows(self.cal_windows, self.channels)
+            cal = tc.Calibration.from_windows(self.cal_windows, self.channels, self.clench_fit, self.proc)
         except RuntimeError as e:
             self.stage, self.msg = "cal_failed", str(e)
             self.mark("calibration/end/failed")
-            if self.cal is not None:          # keep using the previous calibration's EMG baseline
-                self.proc.emg_baseline = self.cal.emg_baseline
+            self.proc.use(self.cal)           # keep using the previous calibration, if there is one
             return
         self.cal = cal
-        self.proc.emg_baseline = cal.emg_baseline
+        self.proc.use(cal)
         self.note = ""
         cal.save(self.dir / "calibration.json")
         cal.save(Path(self.a.out) / "calibration_latest.json")       # auto-loaded next time
@@ -222,7 +275,8 @@ class Game(QWidget):
         self.cal_source = "new calibration (saved; loads automatically next time)"
         self.live_ci_smooth.reset()
         self.stage = "cal_done"
-        self.mark(f"calibration/end/ok/clean={cal.n_clean}/emg_rejected={cal.n_emg_rejected}")
+        self.mark(f"calibration/end/ok/clean={cal.n_clean}/emg_rejected={cal.n_emg_rejected}"
+                  f"/hf_rejected={cal.n_hf_rejected}")
 
     def set_calibration(self, path: Path) -> bool:
         try:
@@ -232,7 +286,7 @@ class Game(QWidget):
             print("WARNING:", self.note)
             return False
         self.cal = cal
-        self.proc.emg_baseline = cal.emg_baseline
+        has_muscle = self.proc.use(cal)
         self.cal_source = f"loaded {path.name} ({cal.created or 'unknown date'}, {cal.n_clean} clean windows)"
         warn = []
         if [c for c in cal.channels] != self.channels:
@@ -240,6 +294,11 @@ class Game(QWidget):
                         f"you are using {[c + 1 for c in self.channels]}")
         if cal.emg_baseline is None:
             warn.append("no EMG baseline in this file (old version): relative EMG gate off")
+        if not has_muscle:
+            warn.append("no muscle model for these channels / sampling rate in this file: "
+                        "muscle gate and beta correction off")
+        if [float(v) for v in cal.beta_band] != list(self.proc.beta_band):
+            warn.append(f"it was made with beta {cal.beta_band[0]:g}-{cal.beta_band[1]:g} Hz")
         self.note = ("WARNING: " + "; ".join(warn) + ". Press B to recalibrate.") if warn else ""
         self.mark(f"calibration/loaded/{path.name}")
         print("Calibration:", self.cal_source, self.note)
@@ -308,11 +367,11 @@ class Game(QWidget):
         elif k == Qt.Key.Key_J and self.a.sim:
             self.src.inject_emg(2.0)
             self.mark("sim/emg_burst/2s")
-        elif k == Qt.Key.Key_B and self.stage != "cal":
+        elif k == Qt.Key.Key_B and self.stage not in ("cal", "clench"):
             if self.stage == "play" and self.round is not None:
                 self.end_round(quit_=True)
             self.stage = "cal_ready"
-        elif k == Qt.Key.Key_L and self.stage not in ("cal", "play"):
+        elif k == Qt.Key.Key_L and self.stage not in ("cal", "clench", "play"):
             self.load_calibration_dialog()
         elif k in (Qt.Key.Key_Up, Qt.Key.Key_Plus, Qt.Key.Key_Equal) and self.stage in ("ready", "result", "cal_done"):
             self.change_level(+1)
@@ -359,15 +418,19 @@ class Game(QWidget):
         if st == "check":
             self.draw_check(p, W, H)
         elif st == "cal_ready":
-            self.title(p, W, f"BASELINE CALIBRATION  {self.a.cal_s:.0f} S", 0.1 * H, WARN)
-            self.art.actor(p, self.art.you.get("sit"), YOU, W / 2, 0.78 * H, 2, self.clock())
+            self.title(p, W, f"CALIBRATION  {tc.CLENCH_S:.0f} + {self.a.cal_s:.0f} S", 0.1 * H, WARN)
+            self.art.actor(p, self.art.you.get("sit"), YOU, W / 2, 0.80 * H, 2, self.clock())
             for i, s in enumerate([
-                "Sit comfortably. Eyes open, gaze on the dot in the middle of the screen.",
-                "Relax your face and jaw. Don't do anything special: this is your REST baseline.",
-                "Try not to blink much or move.",
+                f"1. Face muscles ({tc.CLENCH_S:.0f} s): follow the screen. Clench your jaw 3 times, frown twice,",
+                "    relax in between. This teaches the game what your muscles look like, so they can't pull the rope.",
+                f"2. Rest ({self.a.cal_s:.0f} s): sit comfortably, eyes open, gaze on the dot in the middle of the screen.",
+                "    Relax your face and jaw. Don't do anything special: this is your REST baseline.",
+                "    Try not to blink much or move.",
                 "", "SPACE to start    ·    Q to quit"]):
-                self.line(p, W, s, 0.22 * H + i * 34, 16, FG if i < 3 else MUTED)
+                self.line(p, W, s, 0.20 * H + i * 30, 14, FG if i < 5 else MUTED)
             self.press(p, W, "PRESS SPACE", 0.84 * H)
+        elif st == "clench":
+            self.draw_clench(p, W, H)
         elif st == "cal":
             left = max(0.0, self.a.cal_s - (time.monotonic() - self.cal_t0))
             n_clean = sum(w.clean for w in self.cal_windows)
@@ -392,11 +455,21 @@ class Game(QWidget):
             self.title(p, W, "CALIBRATION SAVED", 0.12 * H, YOU)
             self.art.actor(p, self.art.you.get("wave"), YOU, W / 2, 0.97 * H, 2, self.clock())
             self.line(p, W, f"{c.n_clean} of {c.n_windows} windows were clean "
-                      f"({c.n_emg_rejected} dropped by the EMG z-gate).  "
-                      f"Rest ln(EMG power): mean {c.emg_mu:.2f}, sd {c.emg_sd:.2f}", 0.25 * H, 14)
+                      f"({c.n_emg_rejected} dropped by the EMG z-gate, {c.n_hf_rejected} by the muscle gate).  "
+                      f"Rest ln(EMG power): mean {c.emg_mu:.2f}, sd {c.emg_sd:.2f}", 0.22 * H, 14)
             for i, (n, m, s) in enumerate(zip(("f1 = ln(beta/alpha)", "f2 = ln(beta/(alpha+theta))",
                                                 "f3 = ln(beta/theta)"), c.mu, c.sigma)):
-                self.line(p, W, f"{n}:   mean {m:+.3f}   sd {s:.3f}", 0.32 * H + i * 28, 14, MUTED)
+                self.line(p, W, f"{n}:   mean {m:+.3f}   sd {s:.3f}", 0.28 * H + i * 26, 14, MUTED)
+            m = c.muscle_model
+            if m is not None:
+                self.line(p, W, f"Muscle meter {self.proc.hf.label}:   " + "   ".join(
+                    f"ch {ch + 1}: k {k:.2f} (R² {r2:.2f})"
+                    for ch, k, r2 in zip(self.channels, m.k, m.r2)), 0.41 * H, 14,
+                    WARN if self.proc.hf.weak else MUSCLE_COLOR)
+                why = [f"ch {ch + 1}: {n}" for ch, n in zip(self.channels, m.notes) if n]
+                self.line(p, W, "   ·   ".join(why) if why else
+                          "beta is corrected with k before it enters the index; the gate freezes the rope",
+                          0.455 * H, 10, WARN if why else MUTED)
             self.line(p, W, "Now focus to pull. CI 0 = your rest, +1 = one SD more focused than rest.",
                       0.55 * H, 16)
             self.line(p, W, "SPACE start round 1    ·    B recalibrate    ·    C signal check    ·    Q quit",
@@ -405,6 +478,27 @@ class Game(QWidget):
             self.draw_arena(p, W, H)
         self.art.scanlines(p, QRectF(self.rect()))
         p.end()
+
+    def draw_clench(self, p, W, H):
+        """Guided clench step: one big instruction per phase, with its countdown."""
+        t = self.clench_n / self.src.fs
+        i, label, left = tc.clench_phase_at(t)
+        head, sub, color = CLENCH_PROMPT[label]
+        self.title(p, W, f"FACE MUSCLES   {max(0.0, tc.CLENCH_S - t):3.0f} S LEFT", 0.1 * H, WARN)
+        self.title(p, W, head, 0.36 * H, color, 32)
+        self.line(p, W, sub, 0.47 * H, 16, FG)
+        self.title(p, W, f"{math.ceil(left):d}", 0.56 * H, color, 32)
+        # progress: one block per phase, tall blocks = contract
+        n = len(tc.CLENCH_PHASES)
+        bw = min(40.0, W * 0.8 / n)
+        x0 = W / 2 - n * bw / 2
+        for j, (lab, _) in enumerate(tc.CLENCH_PHASES):
+            hgt = 10 if lab == "relax" else 22
+            col = CLENCH_PROMPT[lab][2] if j <= i else MUTED
+            p.fillRect(QRectF(x0 + j * bw + 2, 0.74 * H - hgt, bw - 4, hgt), FG if j == i else col)
+        self.line(p, W, "tall blocks: contract and hold   ·   low blocks: let go completely", 0.76 * H, 11, MUTED)
+        if self.a.sim:
+            self.line(p, W, "sim: the muscle bursts are injected automatically", 0.9 * H, 11, WARN)
 
     def clock(self) -> float:
         """Seconds since the window opened (drives the sprite animations only)."""
@@ -492,10 +586,13 @@ class Game(QWidget):
                 txt += f"   ·   theta {w.theta:.1f}  alpha {w.alpha:.1f}  beta {w.beta:.1f} uV²"
             if not math.isnan(w.z_emg):
                 txt += f"   ·   z_EMG {w.z_emg:+.1f}"
+            if not math.isnan(w.muscle):
+                txt += f"   ·   muscle {w.muscle:.2f}"
             if self.cal is not None and w.clean:
                 txt += f"   ·   CI {self.live_ci_smooth.value:+.2f}"
             self.line(p, W, txt, H * 0.76, 12, YOU if w.clean else ART_COLOR.get(w.artifact, WARN))
-        self.line(p, W, "Dotted lines = ±50 uV, last 5 s, filtered 1-45 Hz + 50 Hz notch.", H * 0.81, 11, MUTED)
+        self.line(p, W, "Dotted lines = ±50 uV, last 5 s, filtered 1-45 Hz + 50 Hz notch."
+                  f"   Muscle meter: raw signal, {self.proc.hf.label}.", H * 0.81, 11, MUTED)
         self.line(p, W, "Test: blink 3 times (big bumps -> BLINK), clench your jaw (fuzz -> EMG), then relax (clean).",
                   H * 0.85, 13)
         if self.cal is not None:
@@ -576,6 +673,18 @@ class Game(QWidget):
             info += "   ·   " + self.note
         p.fillRect(QRectF(0, scene_bot, W, 24), tr.INK)
         self.line(p, W, info, scene_bot + 3, 10, WARN if self.a.sim or self.note else MUTED)
+        # muscle meter (0-1) on the left of the strip; purple above MUSCLE_WARN
+        muscle = self.last_w.muscle if self.last_w is not None else float("nan")
+        tense = math.isfinite(muscle) and muscle > tc.MUSCLE_WARN
+        if math.isfinite(muscle):
+            f = QFont()
+            f.setPointSize(9)
+            p.setFont(f)
+            p.setPen(MUSCLE_COLOR if tense else MUTED)
+            p.drawText(QRectF(10, scene_bot + 4, 60, 16), AL, "face")
+            p.fillRect(QRectF(46, scene_bot + 8, 90, 8), PANEL)
+            p.fillRect(QRectF(46, scene_bot + 8, 90 * muscle, 8), MUSCLE_COLOR if tense else YOU)
+            p.fillRect(QRectF(46 + 90 * tc.MUSCLE_WARN, scene_bot + 6, 1, 12), MUTED)
 
         # ---- banners inside the scene
         w = self.last_w
@@ -584,6 +693,11 @@ class Game(QWidget):
             msg = ART_MSG[w.artifact].upper()
             p.fillRect(QRectF(W / 2 - len(msg) * 8 - 16, banner_y - 8, len(msg) * 16 + 32, 32), QColor(2, 3, 10, 200))
             art.text(p, QRectF(0, banner_y, W, 20), msg, 16, ART_COLOR[w.artifact])
+        elif playing and tense:
+            # not gated yet, but the muscle meter is rising: tell the player before the rope freezes
+            msg = "RELAX YOUR FACE"
+            p.fillRect(QRectF(W / 2 - len(msg) * 6 - 12, banner_y - 6, len(msg) * 12 + 24, 26), QColor(2, 3, 10, 200))
+            art.text(p, QRectF(0, banner_y, W, 16), msg, 12, MUSCLE_COLOR)
         elif playing and rs.wall_t < 1.2:
             art.text(p, QRectF(0, banner_y, W, 40), "PULL!", 32, WARN)
         elif self.stage == "ready":
@@ -637,7 +751,8 @@ class Game(QWidget):
         last = next((h[6:9] for h in reversed(hist) if math.isfinite(h[7])), None)
         self.legend(p, bx, cy0 - 21, cw,
                     [(f"{name}: {math.exp(v):.1f} µV²" if last else name, col)
-                     for (name, col), v in zip(BANDS, last or (0, 0, 0))])
+                     for (name, col), v in zip(
+                         (*BANDS[:2], (f"β beta {self.a.beta_band}", BANDS[2][1])), last or (0, 0, 0))])
         f.setPointSize(9)
         f.setBold(False)
         p.setFont(f)
@@ -753,6 +868,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--channels", type=int, nargs=2, default=[c + 1 for c in tc.DEFAULT_CHANNELS],
                     metavar=("CH_A", "CH_B"), help="Ganglion channels to use, 1-based (default: 2 4)")
+    ap.add_argument("--emg-channels", type=int, nargs="*", default=[], metavar="CH",
+                    help="extra channels (1-based) used only for the muscle gate, e.g. electrodes near "
+                         "the jaw or behind the ears (default: none)")
+    ap.add_argument("--beta-band", choices=list(tc.BETA_BANDS), default="13-25",
+                    help="beta band in Hz (default 13-25; 13-20 stays further away from muscle activity)")
     ap.add_argument("--stream", default=None, help="LSL stream name (part of it is OK); default: first EEG stream")
     ap.add_argument("--calibration", default=None, help="load a saved calibration JSON instead of recalibrating")
     ap.add_argument("--start-level", type=int, default=1,
