@@ -1,0 +1,741 @@
+"""EEG Tug-of-War against the computer.
+
+Your concentration index (CI) from 2 forehead EEG channels sets how hard you pull.
+Stages: signal check -> 90 s rest calibration -> rounds of up to 60 s.
+
+Keys:  SPACE start / continue    B recalibrate    Q quit
+       C signal check (between rounds)    L load a saved calibration
+       Up / Down  level up / down (between rounds; levels 1-10)
+       --sim only: M toggle rest/focus, J inject a 2-s EMG burst (20-60 Hz)
+
+Every session folder gets raw_eeg.csv (all raw LSL samples + timestamps), events.csv
+(markers on the same clock), windows.csv, rounds.csv and calibration.json.
+
+Real Ganglion (OpenBCI GUI -> Networking -> LSL, TimeSeriesRaw):
+    python tug_game.py
+Without hardware:
+    python tug_game.py --sim
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import sys
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import QApplication, QFileDialog, QWidget
+
+import tug_common as tc
+
+BG, PANEL = QColor("#1e2430"), QColor("#262d3a")
+FG, MUTED = QColor("#e8ecf2"), QColor("#8a94a6")
+YOU, CPU, WARN, BAD = QColor("#3fb68b"), QColor("#e06c5a"), QColor("#f2c14e"), QColor("#ff6b6b")
+COMPONENTS = (("z1 β/α", QColor("#5fb3f5")),
+              ("z2 β/(α+θ)", QColor("#f5a25f")),
+              ("z3 β/θ", QColor("#f06fb0")))
+BANDS = (("θ theta 4-8", QColor("#7ec8e3")),
+         ("α alpha 8-13", QColor("#aed581")),
+         ("β beta 13-25", QColor("#e57373")))
+ART_COLOR = {"BLINK": WARN, "EMG": QColor("#c77dff"), "FLAT": BAD}
+ART_MSG = {"BLINK": "blink / movement", "EMG": "relax face & jaw", "FLAT": "flat signal: check electrodes"}
+PLOT_S = 30.0
+
+
+class Markers:
+    """Event markers: always written to events.csv (LSL clock), optionally also as an LSL stream."""
+
+    def __init__(self, enabled: bool, path: Path):
+        self.f = open(path, "w", newline="")
+        self.csv = csv.writer(self.f)
+        self.csv.writerow(["lsl_time", "event"])
+        self.outlet = None
+        if enabled:
+            try:
+                from pylsl import StreamInfo, StreamOutlet, cf_string
+                self.outlet = StreamOutlet(StreamInfo(tc.MARKER_STREAM, "Markers", 1, 0, cf_string,
+                                                      "tug_markers_v2"))
+            except Exception as e:
+                print("LSL markers disabled:", e)
+
+    def __call__(self, text: str):
+        t = tc.now_lsl()
+        print(f"[marker {t:.3f}]", text)
+        self.csv.writerow([f"{t:.6f}", text])
+        self.f.flush()
+        if self.outlet:
+            self.outlet.push_sample([text], t)
+
+    def close(self):
+        self.f.close()
+
+
+class Game(QWidget):
+    def __init__(self, a):
+        super().__init__()
+        self.a = a
+        self.setWindowTitle("EEG Tug-of-War")
+        self.resize(1150, 760)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.rng = np.random.default_rng(a.seed)
+
+        # source + processing
+        if a.sim:
+            self.src = tc.SimSource(seed=a.seed)
+        else:
+            self.src = tc.LSLSource(a.stream)
+        self.channels = [c - 1 for c in a.channels]
+        bad = [c + 1 for c in self.channels if not 0 <= c < self.src.n_channels]
+        if bad:
+            raise SystemExit(f"Channel(s) {bad} not in stream {self.src.name} "
+                             f"({self.src.n_channels} channels)")
+        self.proc = tc.Processor(self.src.fs, self.channels, self.src.n_channels)
+        print(f"EEG: {self.src.name}, {self.src.fs:.0f} Hz, {self.src.n_channels} ch, "
+              f"using channels {a.channels}")
+
+        # session files
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.dir = Path(a.out) / f"session_{stamp}"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.mark = Markers(not a.no_lsl, self.dir / "events.csv")
+        # raw samples, all channels, unfiltered, with LSL timestamps (local LSL clock)
+        self.raw_f = open(self.dir / "raw_eeg.csv", "w", newline="")
+        self.raw_csv = csv.writer(self.raw_f)
+        self.raw_csv.writerow(["lsl_time", *self.src.channel_labels])
+        self._raw_flush = time.monotonic()
+        self.win_f = open(self.dir / "windows.csv", "w", newline="")
+        self.win_csv = csv.DictWriter(self.win_f, fieldnames=tc.WINDOW_FIELDS)
+        self.win_csv.writeheader()
+        self.rounds_path = self.dir / "rounds.csv"
+        with open(self.rounds_path, "w", newline="") as f:
+            csv.DictWriter(f, fieldnames=tc.ROUND_FIELDS).writeheader()
+
+        # state: calibration is loaded automatically from the last run unless --fresh
+        self.cal = None
+        self.note = ""
+        self.cal_source = ""
+        latest = Path(a.out) / "calibration_latest.json"
+        if a.calibration:
+            self.set_calibration(Path(a.calibration))
+        elif not a.fresh and latest.exists():
+            self.set_calibration(latest)
+        self.stage = "check"
+        self.after_check = "ready" if self.cal else "cal_ready"
+        self.msg = ""
+        self.cal_windows: list[tc.WindowResult] = []
+        self.cal_t0 = 0.0
+        self.round: tc.TugRound | None = None
+        self.round_no = 0
+        self.level = max(1, min(tc.N_LEVELS, a.start_level))
+        self.last_result: dict | None = None
+        self.last_w: tc.WindowResult | None = None
+        self.live_ci_smooth = tc.CISmoother()      # for the signal-check display only
+        self.hist = deque(maxlen=int(PLOT_S / tc.UPDATE_S))   # (ci_smooth, cpu, artifact, z1s, z2s, z3s, ln θ, ln α, ln β)
+        self.t0 = time.monotonic()
+        self.mark(f"session/start/source={self.src.name}/fs={self.src.fs:.0f}/channels={a.channels}")
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(30)
+        self._auto_t = time.monotonic()
+
+    # ----------------------------------------------------------- loop
+    def tick(self):
+        x, ts = self.src.pull()
+        if len(x):
+            self.raw_csv.writerows([[f"{t:.6f}", *(f"{v:.3f}" for v in row)] for t, row in zip(ts, x)])
+            if time.monotonic() - self._raw_flush > 2.0:
+                self.raw_f.flush()
+                self.win_f.flush()
+                self._raw_flush = time.monotonic()
+        for w in self.proc.push(x, ts):
+            self.last_w = w
+            self.handle_window(w)
+        if self.stage == "cal" and time.monotonic() - self.cal_t0 >= self.a.cal_s:
+            self.finish_calibration()
+        if self.a.autoplay:
+            self.autoplay()
+        self.update()
+
+    def handle_window(self, w: tc.WindowResult):
+        row = dict(time=f"{w.time:.6f}", stage=self.stage, round=self.round_no if self.round else "",
+                   theta=_f(w.theta), alpha=_f(w.alpha), beta=_f(w.beta), emg_ratio=_f(w.emg_ratio),
+                   ptp=_f(w.ptp, 2), n_clean_segments=w.n_clean_segments, artifact=w.artifact or "none",
+                   f1=_f(w.f1), f2=_f(w.f2), f3=_f(w.f3), CI="", CI_smooth="", player_force="",
+                   computer_force="", rope="", ln_emg=_f(w.ln_emg), z_emg=_f(w.z_emg, 3), round_timer="")
+        if self.stage == "cal":
+            self.cal_windows.append(w)
+        elif self.stage == "play" and self.round is not None:
+            ci, ci_s = self.round.step(w, self.cal)
+            s = self.round.s
+            zs = self.round.z_smooth
+            row.update(CI=_f(ci), CI_smooth=_f(ci_s), player_force=_f(s.player_force),
+                       computer_force=_f(s.computer_force), rope=_f(s.rope), round_timer=_f(s.t, 2),
+                       **{f"z{i + 1}": _f(v) for i, v in enumerate(self.round.z)},
+                       **{f"z{i + 1}_smooth": _f(v) for i, v in enumerate(zs)})
+            bands = [math.log(v) if w.clean and v > 0 else float("nan")
+                     for v in (w.theta, w.alpha, w.beta)]
+            self.hist.append((ci_s, s.computer_force, w.artifact, *zs, *bands))
+            if self.round.over:
+                self.end_round()
+        elif self.cal is not None and w.clean:
+            # outside play: show (and log) the live CI so you can see the index respond
+            ci = self.cal.ci(w)
+            row.update(CI=_f(ci), CI_smooth=_f(self.live_ci_smooth.update(ci)),
+                       **{f"z{i + 1}": _f(v) for i, v in enumerate(self.cal.z(w))})
+        self.win_csv.writerow(row)
+
+    # ----------------------------------------------------------- stages
+    def start_calibration(self):
+        self.round = None
+        self.cal_windows = []
+        self.proc.emg_baseline = None      # the new baseline is measured during this rest period
+        self.cal_t0 = time.monotonic()
+        self.stage = "cal"
+        self.mark("calibration/start")
+
+    def finish_calibration(self):
+        try:
+            cal = tc.Calibration.from_windows(self.cal_windows, self.channels)
+        except RuntimeError as e:
+            self.stage, self.msg = "cal_failed", str(e)
+            self.mark("calibration/end/failed")
+            if self.cal is not None:          # keep using the previous calibration's EMG baseline
+                self.proc.emg_baseline = self.cal.emg_baseline
+            return
+        self.cal = cal
+        self.proc.emg_baseline = cal.emg_baseline
+        self.note = ""
+        cal.save(self.dir / "calibration.json")
+        cal.save(Path(self.a.out) / "calibration_latest.json")       # auto-loaded next time
+        lib = Path(self.a.out) / "calibrations"
+        lib.mkdir(exist_ok=True)
+        cal.save(lib / f"calibration_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        self.cal_source = "new calibration (saved; loads automatically next time)"
+        self.live_ci_smooth.reset()
+        self.stage = "cal_done"
+        self.mark(f"calibration/end/ok/clean={cal.n_clean}/emg_rejected={cal.n_emg_rejected}")
+
+    def set_calibration(self, path: Path) -> bool:
+        try:
+            cal = tc.Calibration.load(path)
+        except Exception as e:
+            self.note = f"could not load {path.name}: {e}"
+            print("WARNING:", self.note)
+            return False
+        self.cal = cal
+        self.proc.emg_baseline = cal.emg_baseline
+        self.cal_source = f"loaded {path.name} ({cal.created or 'unknown date'}, {cal.n_clean} clean windows)"
+        warn = []
+        if [c for c in cal.channels] != self.channels:
+            warn.append(f"it was made on channels {[c + 1 for c in cal.channels]}, "
+                        f"you are using {[c + 1 for c in self.channels]}")
+        if cal.emg_baseline is None:
+            warn.append("no EMG baseline in this file (old version): relative EMG gate off")
+        self.note = ("WARNING: " + "; ".join(warn) + ". Press B to recalibrate.") if warn else ""
+        self.mark(f"calibration/loaded/{path.name}")
+        print("Calibration:", self.cal_source, self.note)
+        return True
+
+    def load_calibration_dialog(self):
+        start = str(Path(self.a.out).resolve())
+        fn, _ = QFileDialog.getOpenFileName(self, "Load calibration", start, "Calibration (*.json)")
+        if fn and self.set_calibration(Path(fn)):
+            self.live_ci_smooth.reset()
+            if self.stage in ("cal_ready", "cal_failed", "cal_done"):
+                self.stage = "ready"
+
+    @property
+    def difficulty(self) -> float:
+        return tc.level_force(self.level)
+
+    def change_level(self, delta: int):
+        self.level = max(1, min(tc.N_LEVELS, self.level + delta))
+        self.mark(f"level/{self.level}/difficulty={self.difficulty:.2f}")
+
+    def start_round(self):
+        self.round_no += 1
+        self.round = tc.TugRound(self.round_no, self.difficulty, self.level, self.rng)
+        self.hist.clear()
+        self.stage = "play"
+        self.mark(f"round/start/{self.round_no}/level={self.level}/difficulty={self.difficulty:.2f}")
+
+    def end_round(self, quit_: bool = False):
+        s = self.round.s
+        frac_clean = s.n_clean / s.n_windows if s.n_windows else 0.0
+        level_up = (not quit_ and s.winner == "player" and s.end_reason == "rope"
+                    and frac_clean >= tc.MIN_CLEAN_TIME_FRAC and self.level < tc.N_LEVELS)
+        row = self.round.result_row(level_up)
+        if quit_:
+            row.update(winner="quit", end_reason="quit")
+        with open(self.rounds_path, "a", newline="") as f:
+            csv.DictWriter(f, fieldnames=tc.ROUND_FIELDS).writerow(row)
+        self.mark(f"round/end/{s.number}/{row['winner']}/{row['end_reason']}/timer={s.t:.2f}s/"
+                  f"wall={s.wall_t:.2f}s/{'valid' if row['valid'] else 'INVALID'}")
+        self.last_result = row
+        if level_up:
+            self.level += 1
+        self.round = None
+        self.stage = "result"
+
+    def quit(self):
+        if self.stage == "play" and self.round is not None:
+            self.end_round(quit_=True)
+        self.mark("session/end")
+        self.mark.close()
+        self.raw_f.close()
+        self.win_f.close()
+        print(f"Saved session to {self.dir}")
+        self.timer.stop()
+        self.close()
+
+    # ----------------------------------------------------------- keys
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k == Qt.Key.Key_Q:
+            self.quit()
+        elif k == Qt.Key.Key_M and self.a.sim:
+            self.src.toggle()
+            self.mark(f"sim/mode/{self.src.mode}")
+        elif k == Qt.Key.Key_J and self.a.sim:
+            self.src.inject_emg(2.0)
+            self.mark("sim/emg_burst/2s")
+        elif k == Qt.Key.Key_B and self.stage != "cal":
+            if self.stage == "play" and self.round is not None:
+                self.end_round(quit_=True)
+            self.stage = "cal_ready"
+        elif k == Qt.Key.Key_L and self.stage not in ("cal", "play"):
+            self.load_calibration_dialog()
+        elif k in (Qt.Key.Key_Up, Qt.Key.Key_Plus, Qt.Key.Key_Equal) and self.stage in ("ready", "result", "cal_done"):
+            self.change_level(+1)
+        elif k in (Qt.Key.Key_Down, Qt.Key.Key_Minus) and self.stage in ("ready", "result", "cal_done"):
+            self.change_level(-1)
+        elif k == Qt.Key.Key_C and self.stage in ("ready", "result", "cal_done", "cal_failed"):
+            self.after_check = "ready" if self.cal else "cal_ready"
+            self.stage = "check"
+        elif k == Qt.Key.Key_Space:
+            if self.stage == "check":
+                self.stage = "ready" if self.cal else "cal_ready"
+            elif self.stage in ("cal_ready", "cal_failed"):
+                self.start_calibration()
+            elif self.stage in ("cal_done", "ready", "result"):
+                self.start_round()
+
+    # ----------------------------------------------------------- autoplay (tests only)
+    def autoplay(self):
+        now = time.monotonic()
+        if now - self._auto_t < 2.5:
+            return
+        self._auto_t = now
+        st = self.stage
+        if st == "play" and self.round is not None and getattr(self, "_auto_j", 0) < self.round_no \
+                and self.round.s.wall_t > 6:
+            self._auto_j = self.round_no                # test the J burst once per round
+            self.keyPressEvent(_Key(Qt.Key.Key_J))
+        if st in ("check", "cal_ready", "cal_done", "ready", "result", "cal_failed"):
+            if st == "result" and self.round_no >= self.a.max_rounds:
+                self.quit()
+                return
+            if st == "cal_ready":
+                self.src.mode = "rest"
+            if st in ("cal_done", "ready", "result"):
+                self.src.mode = "focus" if self.round_no % 3 != 2 else "rest"
+            self.keyPressEvent(_Key(Qt.Key.Key_Space))
+
+    # ----------------------------------------------------------- drawing
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), BG)
+        W, H = self.width(), self.height()
+        st = self.stage
+        if st == "check":
+            self.draw_check(p, W, H)
+        elif st == "cal_ready":
+            self.title(p, W, f"Baseline calibration ({self.a.cal_s:.0f} s)", 0.12 * H)
+            for i, s in enumerate([
+                "Sit comfortably. Eyes open, gaze on the dot in the middle of the screen.",
+                "Relax your face and jaw. Don't do anything special: this is your REST baseline.",
+                "Try not to blink much or move.",
+                "", "SPACE to start    ·    Q to quit"]):
+                self.line(p, W, s, 0.3 * H + i * 34, 16, FG if i < 3 else MUTED)
+        elif st == "cal":
+            left = max(0.0, self.a.cal_s - (time.monotonic() - self.cal_t0))
+            n_clean = sum(w.clean for w in self.cal_windows)
+            self.line(p, W, f"REST  ·  {left:3.0f} s left", 0.1 * H, 22, YOU, True)
+            self.line(p, W, f"clean windows so far: {n_clean} (need {tc.CAL_MIN_CLEAN})", 0.17 * H, 13,
+                      YOU if n_clean >= tc.CAL_MIN_CLEAN else MUTED)
+            p.setBrush(FG)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(W / 2, H / 2), 8, 8)
+            if self.a.sim:
+                self.line(p, W, f"sim: {self.src.mode.upper()}  (M rest/focus, J EMG burst)", 0.9 * H, 11, WARN)
+            if self.last_w is not None and not self.last_w.clean:
+                self.line(p, W, ART_MSG[self.last_w.artifact], 0.62 * H, 16,
+                          ART_COLOR[self.last_w.artifact], True)
+        elif st == "cal_failed":
+            self.title(p, W, "Calibration failed", 0.15 * H, BAD)
+            self.line(p, W, self.msg, 0.3 * H, 14)
+            self.line(p, W, "SPACE to calibrate again    ·    C signal check    ·    Q quit", 0.45 * H, 16)
+        elif st == "cal_done":
+            c = self.cal
+            self.title(p, W, "Calibration saved", 0.12 * H, YOU)
+            self.line(p, W, f"{c.n_clean} of {c.n_windows} windows were clean "
+                      f"({c.n_emg_rejected} dropped by the EMG z-gate).  "
+                      f"Rest ln(EMG power): mean {c.emg_mu:.2f}, sd {c.emg_sd:.2f}", 0.25 * H, 14)
+            for i, (n, m, s) in enumerate(zip(("f1 = ln(beta/alpha)", "f2 = ln(beta/(alpha+theta))",
+                                                "f3 = ln(beta/theta)"), c.mu, c.sigma)):
+                self.line(p, W, f"{n}:   mean {m:+.3f}   sd {s:.3f}", 0.32 * H + i * 28, 14, MUTED)
+            self.line(p, W, "Now focus to pull. CI 0 = your rest, +1 = one SD more focused than rest.",
+                      0.55 * H, 16)
+            self.line(p, W, "SPACE start round 1    ·    B recalibrate    ·    C signal check    ·    Q quit",
+                      0.65 * H, 15, MUTED)
+        elif st in ("ready", "play", "result"):
+            self.draw_arena(p, W, H)
+        p.end()
+
+    def title(self, p, W, s, y, color=FG):
+        self.line(p, W, s, y, 28, color, True)
+
+    def line(self, p, W, s, y, size=16, color=FG, bold=False):
+        f = QFont()
+        f.setPointSize(size)
+        f.setBold(bold)
+        p.setFont(f)
+        p.setPen(color)
+        p.drawText(QRectF(0, y, W, size * 2.4), Qt.AlignmentFlag.AlignHCenter, s)
+
+    def draw_check(self, p, W, H):
+        if self.a.sim:
+            self.title(p, W, "Signal check  ·  SIMULATED DATA (--sim), not the headset", 8, WARN)
+        else:
+            self.title(p, W, "Signal check", 8)
+        since = self.proc.seconds_since_data()
+        if since is None or since > 1.0:
+            s = (f"NO DATA from {self.src.name}" if since is None else
+                 f"NO DATA for {since:.0f} s: is OpenBCI GUI still streaming, with LSL started?")
+            self.line(p, W, s, 50, 14, BAD, True)
+        else:
+            rate = self.proc.measured_rate()
+            ok = abs(rate - self.src.fs) < 0.15 * self.src.fs
+            self.line(p, W, f"Receiving '{self.src.name}': {rate:.0f} samples/s (expected {self.src.fs:.0f})"
+                      + ("" if ok else "  <- check the stream"), 50, 14, YOU if ok else WARN)
+        n = self.src.n_channels
+        buf = self.proc.buf
+        top0, bottom = 90, H * 0.74
+        lane = (bottom - top0) / n
+        x0, x1 = W * 0.05, W * 0.95
+        disp = None
+        if len(buf) >= self.src.fs * 2:
+            disp = self.proc.filtered(buf[-int(tc.FILTER_S * self.src.fs):])
+        for c in range(n):
+            top = top0 + c * lane
+            used = c in self.channels
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(PANEL if used else QColor("#222833"))
+            p.drawRect(QRectF(x0, top + 3, x1 - x0, lane - 6))
+            mid = top + lane / 2
+            scale = (lane / 2 - 6) / 100.0
+            p.setPen(QPen(MUTED, 1, Qt.PenStyle.DotLine))
+            for uv in (-50, 50):
+                p.drawLine(QPointF(x0, mid - uv * scale), QPointF(x1, mid - uv * scale))
+            status, color = "no data", MUTED
+            if disp is not None:
+                y = disp[:, c]
+                xs = np.linspace(x0, x1, len(y))
+                step = max(1, len(y) // 1200)
+                pts = [QPointF(float(a), float(mid - np.clip(b, -100, 100) * scale))
+                       for a, b in zip(xs[::step], y[::step])]
+                p.setPen(QPen(YOU if used else MUTED, 1.3))
+                p.drawPolyline(pts)
+                status, color = channel_status(y, buf[-len(y):, c], self.src.fs)
+            f = QFont()
+            f.setPointSize(12)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(FG if used else MUTED)
+            p.drawText(QRectF(x0 + 8, top + 6, 400, 20), Qt.AlignmentFlag.AlignLeft,
+                       f"Channel {c + 1}" + ("  (used by the game)" if used else ""))
+            p.setPen(color if used else MUTED)
+            f.setBold(False)
+            p.setFont(f)
+            p.drawText(QRectF(x0 + 8, top + lane - 28, x1 - x0 - 16, 20), Qt.AlignmentFlag.AlignLeft, status)
+        w = self.last_w
+        if w is not None:
+            art = w.artifact or "clean"
+            txt = (f"Game window (ch {self.a.channels[0]} & {self.a.channels[1]}):  {art}   ·   "
+                   f"ptp {w.ptp:.0f} uV   ·   clean segments {w.n_clean_segments}/5   ·   "
+                   f"EMG ratio {_f(w.emg_ratio, 2) or '-'}")
+            if w.clean:
+                txt += f"   ·   theta {w.theta:.1f}  alpha {w.alpha:.1f}  beta {w.beta:.1f} uV²"
+            if not math.isnan(w.z_emg):
+                txt += f"   ·   z_EMG {w.z_emg:+.1f}"
+            if self.cal is not None and w.clean:
+                txt += f"   ·   CI {self.live_ci_smooth.value:+.2f}"
+            self.line(p, W, txt, H * 0.76, 12, YOU if w.clean else ART_COLOR.get(w.artifact, WARN))
+        self.line(p, W, "Dotted lines = ±50 uV, last 5 s, filtered 1-45 Hz + 50 Hz notch.", H * 0.81, 11, MUTED)
+        self.line(p, W, "Test: blink 3 times (big bumps -> BLINK), clench your jaw (fuzz -> EMG), then relax (clean).",
+                  H * 0.85, 13)
+        if self.cal is not None:
+            self.line(p, W, "Calibration: " + self.cal_source + "   ·   B recalibrate   ·   L load another",
+                      H * 0.95, 11, WARN if self.note else MUTED)
+            if self.note:
+                self.line(p, W, self.note, H * 0.97, 10, WARN)
+        else:
+            self.line(p, W, "No saved calibration yet   ·   L load one from a file", H * 0.95, 11, MUTED)
+        nxt = "play" if self.cal else "go to calibration"
+        self.line(p, W, f"SPACE to {nxt}    ·    Q to quit" +
+                  ("    ·    sim: M rest/focus, J EMG burst" if self.a.sim else ""),
+                  H * 0.91, 15)
+
+    def draw_arena(self, p, W, H):
+        rs = self.round.s if self.round else None
+        left = tc.ROUND_S - rs.t if rs else tc.ROUND_S
+        shown_round = self.round_no if rs else self.round_no + 1
+        adj = "   (Up / Down to change)" if self.stage in ("ready", "result") else ""
+        self.line(p, W, f"Round {shown_round}   ·   Level {self.level} / {tc.N_LEVELS}   ·   computer force "
+                  f"{self.difficulty:+.2f}{adj}", 8, 14, MUTED)
+        paused = self.stage == "play" and self.last_w is not None and not self.last_w.clean
+        self.line(p, W, f"{left:4.1f} s" + ("   (timer paused)" if paused else ""), 32, 20,
+                  WARN if paused else FG, True)
+        if self.a.sim:
+            self.line(p, W, f"sim: {self.src.mode.upper()}   (M rest/focus, J EMG burst)", 62, 11, WARN)
+        elif self.note:
+            self.line(p, W, self.note, 62, 11, WARN)
+
+        # rope: +1 = your side (right)
+        ry = H * 0.22
+        x0, x1 = W * 0.12, W * 0.88
+        p.setPen(QPen(QColor("#c8a46a"), 6))
+        p.drawLine(QPointF(x0, ry), QPointF(x1, ry))
+        p.setPen(QPen(MUTED, 2, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(W / 2, ry - 50), QPointF(W / 2, ry + 50))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(CPU)
+        p.drawEllipse(QPointF(x0 - 30, ry), 26, 26)
+        p.setBrush(YOU)
+        p.drawEllipse(QPointF(x1 + 30, ry), 26, 26)
+        f = QFont()
+        f.setPointSize(12)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(FG)
+        p.drawText(QRectF(x0 - 80, ry + 30, 100, 24), Qt.AlignmentFlag.AlignHCenter, "COMPUTER")
+        p.drawText(QRectF(x1 - 20, ry + 30, 100, 24), Qt.AlignmentFlag.AlignHCenter, "YOU")
+        rope = rs.rope if rs else 0.0
+        fx = W / 2 + rope * (x1 - x0) / 2
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(WARN)
+        p.drawRect(QRectF(fx - 6, ry - 36, 12, 72))
+
+        # force bars (scale -3..+3, zero in the middle)
+        by = H * 0.36
+        bx0, bx1 = W * 0.25, W * 0.75
+        for i, (name, val, col) in enumerate((("your", rs.player_force if rs else 0.0, YOU),
+                                              ("computer", rs.computer_force if rs else self.difficulty, CPU))):
+            y = by + i * 34
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(PANEL)
+            p.drawRect(QRectF(bx0, y, bx1 - bx0, 22))
+            zero = (bx0 + bx1) / 2
+            wpx = max(-1.0, min(1.0, val / tc.FORCE_CLIP)) * (bx1 - bx0) / 2
+            p.setBrush(col)
+            p.drawRect(QRectF(min(zero, zero + wpx), y, abs(wpx), 22))
+            p.setPen(QPen(MUTED, 1))
+            p.drawLine(QPointF(zero, y - 3), QPointF(zero, y + 25))
+            f.setPointSize(11)
+            f.setBold(False)
+            p.setFont(f)
+            p.setPen(FG)
+            p.drawText(QRectF(bx0 - 170, y + 2, 160, 20), Qt.AlignmentFlag.AlignRight, f"{name} force {val:+.2f}")
+
+        # CI_smooth plot, last 30 s
+        hist = list(self.hist)
+        n = self.hist.maxlen
+        self.plot(p, QRectF(W * 0.08, H * 0.475, W * 0.84, H * 0.205), hist, n,
+                  [(1, CPU, 2, Qt.PenStyle.DashLine), (0, YOU, 2.5, Qt.PenStyle.SolidLine)],
+                  ticks=(-2, -1, 0, 1, 2))
+        f.setPointSize(10)
+        f.setBold(False)
+        p.setFont(f)
+        p.setPen(MUTED)
+        p.drawText(QRectF(0, H * 0.68 + 2, W, 18), Qt.AlignmentFlag.AlignHCenter,
+                   "green: your CI (smoothed) = 0.45·z1 + 0.35·z2 + 0.20·z3   ·   red dashed: computer force   ·   "
+                   "ticks: yellow blink, purple EMG, red flat   ·   last 30 s")
+
+        # bottom left: the three weighted components (same smoothing as the green line)
+        gap = W * 0.06
+        cw = (W * 0.84 - gap) / 2
+        cy0, ch = H * 0.745, H * 0.125
+        self.plot(p, QRectF(W * 0.08, cy0, cw, ch), hist, n,
+                  [(3 + i, col, 2, Qt.PenStyle.SolidLine) for i, (_, col) in enumerate(COMPONENTS)],
+                  ticks=(-2, 0, 2), tick_h=6)
+        cur = hist[-1][3:6] if hist else (0.0, 0.0, 0.0)
+        self.legend(p, W * 0.08, cy0 - 21, cw,
+                    [(f"{name} ×{wt:.2f} {z * wt:+.2f}", col)
+                     for (name, col), wt, z in zip(COMPONENTS, tc.WEIGHTS, cur)])
+
+        # bottom right: theta, alpha, beta band power (ln µV², per window, clean windows only)
+        bx = W * 0.08 + cw + gap
+        vals = [v for h in hist for v in h[6:9] if math.isfinite(v)]
+        if vals:
+            lo, hi = math.floor(min(vals) - 0.25), math.ceil(max(vals) + 0.25)
+        else:
+            lo, hi = 0.0, 4.0
+        mid = (lo + hi) / 2
+        self.plot(p, QRectF(bx, cy0, cw, ch), hist, n,
+                  [(6 + i, col, 2, Qt.PenStyle.SolidLine) for i, (_, col) in enumerate(BANDS)],
+                  ticks=(lo, mid, hi), tick_h=6, lo=lo, hi=hi, zero_line=False,
+                  label=lambda v: f"{math.exp(v):.3g}")
+        last = next((h[6:9] for h in reversed(hist) if math.isfinite(h[7])), None)
+        self.legend(p, bx, cy0 - 21, cw,
+                    [(f"{name}: {math.exp(v):.1f} µV²" if last else name, col)
+                     for (name, col), v in zip(BANDS, last or (0, 0, 0))])
+        f.setPointSize(9)
+        f.setBold(False)
+        p.setFont(f)
+        p.setPen(MUTED)
+        p.drawText(QRectF(W * 0.08, cy0 + ch + 2, cw, 16), Qt.AlignmentFlag.AlignHCenter,
+                   "components z (smoothed, as the green line); legend = weighted contribution")
+        p.drawText(QRectF(bx, cy0 + ch + 2, cw, 16), Qt.AlignmentFlag.AlignHCenter,
+                   "band power, log scale (µV², 3 s window); gaps = artifact")
+
+        # messages
+        w = self.last_w
+        if self.stage == "play" and w is not None and not w.clean:
+            self.line(p, W, ART_MSG[w.artifact], H * 0.44, 18, ART_COLOR[w.artifact], True)
+        if self.stage == "ready":
+            if getattr(self, "cal_source", ""):
+                self.line(p, W, "Calibration: " + self.cal_source, H * 0.95, 10, MUTED)
+            self.line(p, W, "Focus to pull the rope to your side.   SPACE start   ·   B recalibrate   ·   "
+                      "L load calibration   ·   C signal check   ·   Q quit", H * 0.9, 14)
+        elif self.stage == "result" and self.last_result:
+            r = self.last_result
+            who = {"player": "You won!", "computer": "The computer won.", "draw": "Draw.",
+                   "quit": "Stopped."}[r["winner"]]
+            how = {"rope": "rope pulled all the way", "time": "time up", "quit": "stopped"}[r["end_reason"]]
+            extra = "   Level up!" if r["level_up"] else ""
+            if not r["valid"]:
+                extra += f"   INVALID round: under {tc.MIN_CLEAN_TIME_FRAC:.0%} clean"
+            mci = f"{r['mean_CI']:+.2f}" if r["mean_CI"] != "" else "-"
+            self.line(p, W, f"{who}  ({how}, {r['duration_s']:.0f} s, mean CI {mci}, "
+                      f"{r['pct_clean_windows']}% clean){extra}", H * 0.44, 16,
+                      YOU if r["winner"] == "player" else CPU, True)
+            self.line(p, W, "SPACE next round   ·   B recalibrate   ·   C signal check   ·   Q quit", H * 0.9, 14)
+        elif self.stage == "play":
+            self.line(p, W, "Focus!   ·   Q quit   ·   B recalibrate", H * 0.9, 13, MUTED)
+
+    def plot(self, p, rect: QRectF, hist, n, series, ticks=(-2, -1, 0, 1, 2), tick_h=10,
+             lo=-3.0, hi=3.0, zero_line=True, label=None):
+        """Time plot of hist columns (y range lo..hi) with artifact ticks at the bottom.
+        Non-finite values leave a gap in the line."""
+        px0, px1, py0, py1 = rect.left(), rect.right(), rect.top(), rect.bottom()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(PANEL)
+        p.drawRect(rect)
+
+        def ymap(v):
+            return py1 - (min(hi, max(lo, v)) - lo) / (hi - lo) * (py1 - py0)
+        f = QFont()
+        f.setPointSize(9)
+        p.setFont(f)
+        for v in ticks:
+            solid = zero_line and v == 0
+            p.setPen(QPen(MUTED, 1, Qt.PenStyle.SolidLine if solid else Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(px0, ymap(v)), QPointF(px1, ymap(v)))
+            p.setPen(MUTED)
+            lab = label(v) if label else f"{v:+.0f}"
+            p.drawText(QRectF(px0 - 36, ymap(v) - 8, 32, 16), Qt.AlignmentFlag.AlignRight, lab)
+        if not hist:
+            return
+        xs = [px1 - (len(hist) - 1 - i) * (px1 - px0) / (n - 1) for i in range(len(hist))]
+        for x, h in zip(xs, hist):
+            if h[2]:
+                p.setPen(QPen(ART_COLOR[h[2]], 3))
+                p.drawLine(QPointF(x, py1 - tick_h), QPointF(x, py1))
+        for col_i, color, width, style in series:
+            p.setPen(QPen(color, width, style))
+            seg = []
+            for x, h in zip(xs + [None], hist + [None]):
+                if h is not None and math.isfinite(h[col_i]):
+                    seg.append(QPointF(x, ymap(h[col_i])))
+                    continue
+                if len(seg) > 1:
+                    p.drawPolyline(seg)
+                seg = []
+
+    def legend(self, p, x, y, w, items):
+        """Coloured labels in one row (bold, left to right)."""
+        f = QFont()
+        f.setPointSize(9)
+        f.setBold(True)
+        p.setFont(f)
+        cell = w / len(items)
+        for i, (text, col) in enumerate(items):
+            p.setPen(col)
+            p.drawText(QRectF(x + i * cell, y, cell, 18), Qt.AlignmentFlag.AlignLeft, text)
+
+def channel_status(filt: np.ndarray, raw: np.ndarray, fs: float) -> tuple[str, QColor]:
+    """Plain-language quality verdict for one channel on the signal-check screen."""
+    ptp = float(np.ptp(filt))
+    rms = float(np.sqrt(np.mean(filt ** 2)))
+    r = raw - raw.mean()
+    spec = np.abs(np.fft.rfft(r * np.hanning(len(r)))) ** 2
+    fr = np.fft.rfftfreq(len(r), 1 / fs)
+    mains = spec[(fr > 48) & (fr < 52)].sum() / (spec[(fr > 1) & (fr < 45)].sum() + 1e-12)
+    detail = f"   (RMS {rms:.1f} uV, ptp {ptp:.0f} uV)"
+    if ptp < tc.PTP_FLAT_UV:
+        return "FLAT: channel off in OpenBCI GUI or electrode not connected" + detail, BAD
+    if rms > 60:
+        return "VERY NOISY: press the electrode, add gel, keep cables still" + detail, WARN
+    if mains > 1.0:
+        return "STRONG 50 Hz HUM: poor contact or loose REF/GND (unplug the laptop charger)" + detail, WARN
+    return "OK" + detail, YOU
+
+
+def _f(v, nd=5):
+    return "" if v is None or (isinstance(v, float) and math.isnan(v)) else f"{v:.{nd}f}"
+
+
+class _Key:
+    def __init__(self, k):
+        self._k = k
+
+    def key(self):
+        return self._k
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--channels", type=int, nargs=2, default=[c + 1 for c in tc.DEFAULT_CHANNELS],
+                    metavar=("CH_A", "CH_B"), help="Ganglion channels to use, 1-based (default: 2 4)")
+    ap.add_argument("--stream", default=None, help="LSL stream name (part of it is OK); default: first EEG stream")
+    ap.add_argument("--calibration", default=None, help="load a saved calibration JSON instead of recalibrating")
+    ap.add_argument("--start-level", type=int, default=1,
+                    help=f"level to start at, 1-{tc.N_LEVELS} (default 1; Up/Down changes it between rounds)")
+    ap.add_argument("--fresh", action="store_true",
+                    help="don't auto-load the last calibration (sessions/calibration_latest.json)")
+    ap.add_argument("--cal-s", type=float, default=tc.CAL_S, help=argparse.SUPPRESS)
+    ap.add_argument("--out", default="sessions", help="folder for logs (default ./sessions)")
+    ap.add_argument("--sim", action="store_true", help="simulated 4-channel EEG; M toggles rest/focus")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--no-lsl", action="store_true", help="don't publish the LSL marker stream")
+    ap.add_argument("--autoplay", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--max-rounds", type=int, default=6, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    app = QApplication(sys.argv[:1])
+    g = Game(a)
+    g.show()
+    return app, g
+
+
+if __name__ == "__main__":
+    _app, _g = main()
+    sys.exit(_app.exec())

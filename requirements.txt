@@ -1,0 +1,5 @@
+numpy
+scipy
+pylsl
+PyQt6
+matplotlib
