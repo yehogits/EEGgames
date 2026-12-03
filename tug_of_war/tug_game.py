@@ -637,7 +637,7 @@ class Game(QWidget):
         # poses: whoever pulls less is being dragged (the rope moves with player - computer force);
         # a small dead band keeps both pulling when the forces are close, so nothing flickers
         if winner == "player":
-            pose_you, pose_cpu = "idle", "drag"
+            pose_you, pose_cpu = "win", "lose"
         elif winner == "computer":
             pose_you, pose_cpu = "down", "win"
         elif playing:

@@ -98,8 +98,8 @@ drawing means:
   reaches your side, at which point the computer has been dragged onto the centre line;
 * poses follow the forces: both lean back and **pull** while the forces are within 0.15 of each other;
   otherwise the weaker side is drawn **being dragged** forward (the rope moves with player − computer
-  force). After the round the rope drops: the robot raises a fist when it wins and Roy hangs his
-  head; when you win, Roy stands relaxed and the robot is left stumbling on the centre line;
+  force). After the round the rope drops: when the robot wins it raises a fist and Roy hangs his
+  head; when you win, Roy pumps his fists and the robot slumps, visor dark and smoking;
 * the characters step while the rope is live and freeze (pose and animation) during an artifact
   window, exactly when the rope and the round timer freeze;
 * the force bars are still -3..+3 with zero in the middle, and each one **fills towards its owner's

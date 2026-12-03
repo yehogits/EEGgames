@@ -31,7 +31,8 @@ SHEETS = {"wave": ("roy-wave.png", 55, 92, 3, 400, 21),
 # Arena poses, one PNG per frame, every image facing right (the player is drawn mirrored).
 # name: (files, ms per frame, size, [(anchor x, hand x, hand y) per frame])
 #   size:   on-screen size of one sprite pixel, relative to Roy's idle sprite (the source
-#           images were drawn at different pixel densities; this keeps the bodies the same size)
+#           images were drawn at different pixel densities; this keeps the bodies the same size);
+#           one number for the whole animation, or a tuple with one number per frame
 #   anchor: x of the body's centre over the feet; hand: where the rope is held (sprite pixels)
 POSES = {
     "you": {
@@ -39,12 +40,14 @@ POSES = {
         "pull": (["roy-pull-1.png", "roy-pull-2.png"], 260, 0.80, [(40, 68, 53), (40, 70, 52)]),
         "drag": (["roy-drag.png"], 0, 0.93, [(28, 56, 45)]),
         "down": (["roy-down.png"], 0, 0.97, [(23, 31, 59)]),
+        "win": (["roy-win-1.png", "roy-win-2.png"], 400, (1.0, 0.78), [(28, 28, 50), (27, 27, 64)]),
     },
     "cpu": {
         "idle": (["robot-idle.png"], 0, 0.73, [(52, 92, 107)]),
         "pull": (["robot-pull-1.png", "robot-pull-2.png"], 260, 0.73, [(55, 99, 68), (50, 91, 68)]),
         "drag": (["robot-drag.png"], 0, 0.73, [(42, 91, 66)]),
         "win": (["robot-win.png"], 0, 0.73, [(54, 80, 100)]),
+        "lose": (["robot-lose.png"], 0, 0.73, [(54, 54, 100)]),
     },
 }
 HI = 4               # non-integer sizes are drawn smoothly from a 4x nearest-neighbour copy
@@ -56,12 +59,12 @@ class Sprite:
     """One animation: frames facing right (they may differ in size), with per-frame anchors."""
 
     def __init__(self, frames: list[QPixmap], frame_ms: int, anchors: list[int],
-                 hands: list[tuple[int, int]] | None = None, size: float = 1.0):
+                 hands: list[tuple[int, int]] | None = None, size: float | tuple = 1.0):
         self.frames = frames
         self.frame_ms = frame_ms
         self.anchors = anchors
         self.hands = hands
-        self.size = size
+        self.sizes = list(size) if isinstance(size, (tuple, list)) else [size] * len(frames)
         self._cache: dict[tuple[int, bool, bool], QPixmap] = {}
 
     def index(self, t: float) -> int:
@@ -216,13 +219,13 @@ class Art:
               s: int, t: float = 0.0, mirror: bool = False, lean: float = 0.0, dy: int = 0):
         """Draw a sprite standing at (foot_x, ground). lean shears it sideways row by row
         (top of the head moves by lean * height), which keeps the pixels square.
-        One sprite pixel is s * sprite.size screen pixels; when that is not a whole number the
+        One sprite pixel is s * sprite.sizes[frame] screen pixels; when that is not a whole number the
         frame is drawn smoothly from a HI x nearest-neighbour copy, so the pixels stay sharp."""
         if sprite is None:
             p.fillRect(QRectF(foot_x - 12 * s, ground - 60 * s, 24 * s, 60 * s), color)
             return
         i = sprite.index(t)
-        z = s * sprite.size
+        z = s * sprite.sizes[i]
         hi = abs(z - round(z)) > 1e-6
         pm = sprite.pixmap(i, mirror, hi)
         w, h = sprite.frames[i].width(), sprite.frames[i].height()
@@ -248,7 +251,7 @@ class Art:
             return QPointF(foot_x + sign * 12 * s, ground + dy - 31 * s)
         i = sprite.index(t)
         hx, hy = sprite.hands[i]
-        z = s * sprite.size
+        z = s * sprite.sizes[i]
         return QPointF(foot_x + sign * (hx - sprite.anchors[i]) * z,
                        ground + dy - (sprite.frames[i].height() - hy) * z)
 
