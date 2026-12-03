@@ -89,9 +89,12 @@ K_R2_MIN = 0.3                   # below this the fit is not trusted: k = 0 (gat
 CLENCH_MIN_RISE_MAD = 2.0        # the clench must raise L_hf by >= 2 MAD, else k = 0
 CLENCH_SETTLE_S = 0.5            # reaction time skipped at the start of a clench / frown phase
 CLENCH_RELEASE_S = 1.0           # release time skipped at the start of a relax phase
-# guided clench step, before REST: 5 s relaxed, 3 x (clench 3 s / relax 3 s), 2 x (frown 3 s / relax 3 s)
-CLENCH_PHASES = ((("relax", 5.0),) + (("clench", 3.0), ("relax", 3.0)) * 3
-                 + (("frown", 3.0), ("relax", 3.0)) * 2)
+# guided clench step, before REST (a key press separates the two): 6 s relaxed, 3 x (clench 5 s /
+# relax 4 s), a 6 s "switch" announcing the frowns (face relaxed; left out of the fit, like the
+# first moments of every phase), 2 x (frown 5 s / relax 4 s)
+ACTIVE_PHASES = ("clench", "frown")      # phases where the player contracts (the sim injects EMG)
+CLENCH_PHASES = ((("relax", 6.0),) + (("clench", 5.0), ("relax", 4.0)) * 3 + (("switch", 6.0),)
+                 + (("frown", 5.0), ("relax", 4.0)) * 2)
 CLENCH_S = sum(d for _, d in CLENCH_PHASES)
 # Levels: only the computer's force changes. Your force is clipped to +-FORCE_CLIP (3), so
 # level 1 (computer -3.5) can't be lost and level 10 (computer +3.5) can't be won; the levels
@@ -570,8 +573,9 @@ def clench_phase_at(t: float, phases=CLENCH_PHASES) -> tuple[int, str, float]:
 
 
 def clench_labels(starts, phases=CLENCH_PHASES) -> list[str]:
-    """Label of each 1-s segment: 'relax', 'clench', 'frown', or 'mixed' when it overlaps a
-    phase change or the first moments of a phase (reaction / release time)."""
+    """Label of each 1-s segment: 'relax', 'clench', 'frown', 'switch', or 'mixed' when it overlaps
+    a phase change or the first moments of a phase (reaction / release time). fit_clench() uses
+    only 'relax', 'clench' and 'frown'."""
     labels = []
     for s in starts:
         t0, lab = 0.0, "mixed"

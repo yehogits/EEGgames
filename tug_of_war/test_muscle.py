@@ -49,7 +49,7 @@ def clench_recording(fs: float, rng: np.random.Generator, bursts: bool = True) -
     x = synth_eeg(fs, tc.CLENCH_S, rng)
     t0 = 0.0
     for label, dur in tc.CLENCH_PHASES:
-        if bursts and label != "relax":
+        if bursts and label in tc.ACTIVE_PHASES:
             i = int(round(t0 * fs))
             b = emg_burst(fs, dur, rng)
             x[i:i + len(b)] += b
@@ -133,9 +133,16 @@ def test_clench_fit_rules():
 def test_labels_cover_the_schedule():
     starts = np.arange(0, tc.CLENCH_S - tc.SEG_S + 1e-9, 0.5)
     labels = tc.clench_labels(starts)
-    assert labels.count("clench") == 3 * 4 and labels.count("frown") == 2 * 4
-    assert labels.count("relax") == 8 + 5 * 3
-    assert tc.clench_phase_at(0.0)[1] == "relax" and tc.clench_phase_at(5.5)[1] == "clench"
+    # 1-s segments every 0.5 s, fully inside a phase after its first 0.5 s (contract, switch and the
+    # first relax) or 1.0 s (the other relax phases): 8 per 5-s contraction, 10 in the first relax
+    # and in the 6-s switch, 5 per 4-s relax
+    assert labels.count("clench") == 3 * 8 and labels.count("frown") == 2 * 8
+    assert labels.count("relax") == 10 + 5 * 5
+    assert labels.count("switch") == 10
+    assert tc.clench_phase_at(0.0)[1] == "relax" and tc.clench_phase_at(6.5)[1] == "clench"
+    i_switch = [lab for lab, _ in tc.CLENCH_PHASES].index("switch")
+    assert {lab for lab, _ in tc.CLENCH_PHASES[:i_switch]} == {"relax", "clench"}     # jaw block first
+    assert {lab for lab, _ in tc.CLENCH_PHASES[i_switch + 1:]} == {"relax", "frown"}  # then the frowns
     assert tc.clench_phase_at(tc.CLENCH_S + 1)[2] == 0.0
 
 
@@ -163,7 +170,7 @@ def test_bursts_are_detected_gated_and_corrected(verbose: bool = False):
             print(f"    focus (CI, SD units) in bursts minus rest:  uncorrected {d_unc:+.2f}   "
                   f"corrected {d_cor:+.2f}   (burst windows flagged EMG: "
                   f"{100 * np.mean([w.artifact == 'EMG' for w, b in zip(windows, in_burst) if b]):.0f}%)")
-        # (k comes from a 35-s clench step, so a small residual is left; the gate covers it)
+        # (k comes from a 57-s clench step, so a small residual is left; the gate covers it)
         assert d_unc > 2.0, d_unc
         assert abs(d_cor) < 0.25 * d_unc, (d_cor, d_unc)
 

@@ -1,7 +1,7 @@
 """EEG Tug-of-War against the computer.
 
 Your concentration index (CI) from 2 forehead EEG channels sets how hard you pull.
-Stages: signal check -> calibration (35 s guided clench step, then 90 s rest) -> rounds of up to 60 s.
+Stages: signal check -> calibration (57 s guided clench step, SPACE, then 90 s rest) -> rounds of up to 60 s.
 
 Keys:  SPACE start / continue    B recalibrate    Q quit
        C signal check (between rounds)    L load a saved calibration
@@ -51,7 +51,10 @@ MUSCLE_COLOR = ART_COLOR["EMG"]
 # guided clench step: what the player is asked to do in each kind of phase
 CLENCH_PROMPT = {"relax": ("RELAX YOUR FACE", "jaw loose, forehead smooth", YOU),
                  "clench": ("CLENCH YOUR JAW", "bite hard and hold", MUSCLE_COLOR),
+                 "switch": ("NEXT: FROWN", "jaw part done - keep your face relaxed and get ready", WARN),
                  "frown": ("FROWN", "squeeze your forehead and eyebrows, and hold", MUSCLE_COLOR)}
+# how a phase is named in the "next:" hint shown while relaxing
+CLENCH_NEXT = {"clench": "clench your jaw", "frown": "frown", "switch": "switch to frowning"}
 PLOT_S = 30.0
 
 
@@ -241,13 +244,13 @@ class Game(QWidget):
             for ch, note in zip(self.channels, fit["notes"]):
                 if note:
                     print(f"Clench step, channel {ch + 1}: {note}")
-            self.start_rest()
+            self.stage = "clench_done"          # stop: the rest baseline starts on SPACE
             return
         i, label, _ = tc.clench_phase_at(t)
         if i != self.clench_phase:
             self.clench_phase = i
             self.mark(f"clench_cal/phase/{i + 1}/{label}")
-            if self.a.sim and label != "relax":       # the simulated player clenches by itself
+            if self.a.sim and label in tc.ACTIVE_PHASES:   # the simulated player clenches by itself
                 self.src.inject_emg(tc.CLENCH_PHASES[i][1], rms_uv=25.0)
 
     def start_rest(self):
@@ -372,7 +375,7 @@ class Game(QWidget):
             if self.stage == "play" and self.round is not None:
                 self.end_round(quit_=True)
             self.stage = "cal_ready"
-        elif k == Qt.Key.Key_L and self.stage not in ("cal", "clench", "play"):
+        elif k == Qt.Key.Key_L and self.stage not in ("cal", "clench", "clench_done", "play"):
             self.load_calibration_dialog()
         elif k in (Qt.Key.Key_Up, Qt.Key.Key_Plus, Qt.Key.Key_Equal) and self.stage in ("ready", "result", "cal_done"):
             self.change_level(+1)
@@ -386,6 +389,8 @@ class Game(QWidget):
                 self.stage = "ready" if self.cal else "cal_ready"
             elif self.stage in ("cal_ready", "cal_failed"):
                 self.start_calibration()
+            elif self.stage == "clench_done":
+                self.start_rest()
             elif self.stage in ("cal_done", "ready", "result"):
                 self.start_round()
 
@@ -400,11 +405,11 @@ class Game(QWidget):
                 and self.round.s.wall_t > 6:
             self._auto_j = self.round_no                # test the J burst once per round
             self.keyPressEvent(_Key(Qt.Key.Key_J))
-        if st in ("check", "cal_ready", "cal_done", "ready", "result", "cal_failed"):
+        if st in ("check", "cal_ready", "clench_done", "cal_done", "ready", "result", "cal_failed"):
             if st == "result" and self.round_no >= self.a.max_rounds:
                 self.quit()
                 return
-            if st == "cal_ready":
+            if st in ("cal_ready", "clench_done"):
                 self.src.mode = "rest"
             if st in ("cal_done", "ready", "result"):
                 self.src.mode = "focus" if self.round_no % 3 != 2 else "rest"
@@ -421,17 +426,22 @@ class Game(QWidget):
         elif st == "cal_ready":
             self.title(p, W, f"CALIBRATION  {tc.CLENCH_S:.0f} + {self.a.cal_s:.0f} S", 0.1 * H, WARN)
             self.art.actor(p, self.art.you.get("sit"), YOU, W / 2, 0.80 * H, 2, self.clock())
-            for i, s in enumerate([
-                f"1. Face muscles ({tc.CLENCH_S:.0f} s): follow the screen. Clench your jaw 3 times, frown twice,",
-                "    relax in between. This teaches the game what your muscles look like, so they can't pull the rope.",
-                f"2. Rest ({self.a.cal_s:.0f} s): sit comfortably, eyes open, gaze on the dot in the middle of the screen.",
+            lines = [
+                f"1. Face muscles ({tc.CLENCH_S:.0f} s): follow the screen. Part 1: clench your jaw 3 times.",
+                "    Part 2: frown twice. Hold each one 5 s, relax in between. This teaches the game what",
+                "    your muscles look like, so they can't pull the rope.",
+                "2. Then the game stops and waits for you: press SPACE when you are ready for part 3.",
+                f"3. Rest ({self.a.cal_s:.0f} s): sit comfortably, eyes open, gaze on the dot in the middle of the screen.",
                 "    Relax your face and jaw. Don't do anything special: this is your REST baseline.",
                 "    Try not to blink much or move.",
-                "", "SPACE to start    ·    Q to quit"]):
-                self.line(p, W, s, 0.20 * H + i * 30, 14, FG if i < 5 else MUTED)
+                "", "SPACE to start    ·    Q to quit"]
+            for i, s in enumerate(lines):
+                self.line(p, W, s, 0.20 * H + i * 30, 14, FG if i < len(lines) - 2 else MUTED)
             self.press(p, W, "PRESS SPACE", 0.84 * H)
         elif st == "clench":
             self.draw_clench(p, W, H)
+        elif st == "clench_done":
+            self.draw_clench_done(p, W, H)
         elif st == "cal":
             left = max(0.0, self.a.cal_s - (time.monotonic() - self.cal_t0))
             n_clean = sum(w.clean for w in self.cal_windows)
@@ -481,25 +491,74 @@ class Game(QWidget):
         p.end()
 
     def draw_clench(self, p, W, H):
-        """Guided clench step: one big instruction per phase, with its countdown."""
+        """Guided clench step: one big instruction per phase with its countdown, what comes next
+        while relaxing, and a progress bar grouped into the jaw part and the frown part."""
         t = self.clench_n / self.src.fs
+        phases = tc.CLENCH_PHASES
+        labels = [lab for lab, _ in phases]
         i, label, left = tc.clench_phase_at(t)
+        i_sw = labels.index("switch")
         head, sub, color = CLENCH_PROMPT[label]
-        self.title(p, W, f"FACE MUSCLES   {max(0.0, tc.CLENCH_S - t):3.0f} S LEFT", 0.1 * H, WARN)
+        if label in tc.ACTIVE_PHASES:                        # "CLENCH YOUR JAW 2/3"
+            head += f"  {labels[:i + 1].count(label)}/{labels.count(label)}"
+        part = "PART 1: JAW" if i < i_sw else "PART 2: FROWN" if i > i_sw else "SWITCHING"
+        self.title(p, W, f"FACE MUSCLES - {part}   {max(0.0, tc.CLENCH_S - t):2.0f} S LEFT", 0.1 * H, WARN, 16)
+        if label == "switch":                                # make the change of task impossible to miss
+            p.fillRect(QRectF(0, 0.30 * H, W, 0.36 * H), QColor(242, 198, 90, 38))
+            p.fillRect(QRectF(0, 0.30 * H, W, 3), WARN)
+            p.fillRect(QRectF(0, 0.66 * H - 3, W, 3), WARN)
         self.title(p, W, head, 0.36 * H, color, 32)
         self.line(p, W, sub, 0.47 * H, 16, FG)
-        self.title(p, W, f"{math.ceil(left):d}", 0.56 * H, color, 32)
-        # progress: one block per phase, tall blocks = contract
-        n = len(tc.CLENCH_PHASES)
+        self.title(p, W, f"{math.ceil(left):d}", 0.54 * H, color, 32)
+        if label in ("relax", "switch"):                     # what comes after this pause
+            nxt = next((j for j in range(i + 1, len(phases)) if labels[j] != "relax"), None)
+            if nxt is None:
+                hint = "last one - almost done"
+            else:
+                lab = labels[nxt]
+                hint = "next: " + CLENCH_NEXT[lab]
+                if lab in tc.ACTIVE_PHASES:
+                    hint += f" ({labels[:nxt + 1].count(lab)} of {labels.count(lab)})"
+            self.line(p, W, hint, 0.62 * H, 15, MUTED)
+        # progress: one block per phase, tall = contract, low = relax; the switch is a gold marker
+        n = len(phases)
         bw = min(40.0, W * 0.8 / n)
         x0 = W / 2 - n * bw / 2
-        for j, (lab, _) in enumerate(tc.CLENCH_PHASES):
-            hgt = 10 if lab == "relax" else 22
+        for j, lab in enumerate(labels):
+            hgt = {"relax": 10, "switch": 30}.get(lab, 22)
             col = CLENCH_PROMPT[lab][2] if j <= i else MUTED
-            p.fillRect(QRectF(x0 + j * bw + 2, 0.74 * H - hgt, bw - 4, hgt), FG if j == i else col)
-        self.line(p, W, "tall blocks: contract and hold   ·   low blocks: let go completely", 0.76 * H, 11, MUTED)
+            x = x0 + j * bw + 2
+            w = bw - 4 if lab != "switch" else 6
+            if lab == "switch":
+                x += (bw - 4) / 2 - 3
+            p.fillRect(QRectF(x, 0.74 * H - hgt, w, hgt), FG if j == i else col)
+        for name, a, b in (("JAW", 0, i_sw), ("FROWN", i_sw + 1, n)):
+            cx = x0 + (a + b) * bw / 2
+            self.art.text(p, QRectF(cx - 100, 0.75 * H, 200, 12), name, 8,
+                          WARN if (a <= i < b) else MUTED)
+        self.line(p, W, "tall blocks: contract and hold   ·   low blocks: let go completely", 0.78 * H, 11, MUTED)
         if self.a.sim:
             self.line(p, W, "sim: the muscle bursts are injected automatically", 0.9 * H, 11, WARN)
+
+    def draw_clench_done(self, p, W, H):
+        """Stop between the clench step and the rest baseline: waits for SPACE."""
+        self.title(p, W, "FACE MUSCLES DONE", 0.1 * H, YOU)
+        fit = self.clench_fit
+        if fit is not None:
+            self.line(p, W, f"muscle model {self.proc.hf.label}:   " + "   ".join(
+                f"ch {ch + 1}: k {k:.2f} (R² {r2:.2f})" for ch, k, r2 in zip(self.channels, fit["k"], fit["r2"])),
+                0.2 * H, 13, MUTED)
+            why = [f"ch {ch + 1}: {n}" for ch, n in zip(self.channels, fit["notes"]) if n]
+            if why:
+                self.line(p, W, "   ·   ".join(why) + "   (B to do it again)", 0.25 * H, 11, WARN)
+        self.title(p, W, f"NEXT: REST  {self.a.cal_s:.0f} S", 0.36 * H, FG)
+        for k, s in enumerate(["Sit comfortably, eyes open, gaze on the dot in the middle of the screen.",
+                               "Relax your face and jaw. Don't do anything special.",
+                               "Try not to blink much or move."]):
+            self.line(p, W, s, 0.46 * H + k * 30, 15, FG)
+        self.press(p, W, "PRESS SPACE WHEN READY", 0.62 * H)
+        self.line(p, W, "B start the calibration over    ·    Q quit", 0.68 * H, 13, MUTED)
+        self.art.actor(p, self.art.you.get("sit"), YOU, W / 2, 0.97 * H, 2, self.clock())
 
     def clock(self) -> float:
         """Seconds since the window opened (drives the sprite animations only)."""

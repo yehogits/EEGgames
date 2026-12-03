@@ -207,7 +207,7 @@ def run_sim(fast: bool, seed: int | None, d: Path) -> tuple[str, dict]:
     proc = tc.Processor(src.fs, tc.DEFAULT_CHANNELS, src.n_channels)
     parts = []
     for label, dur in tc.CLENCH_PHASES:
-        if label != "relax":
+        if label in tc.ACTIVE_PHASES:
             src.inject_emg(dur, rms_uv=25.0)
         parts.append(src.generate(int(round(dur * src.fs))))
     cal = tc.calibrate_offline(proc, np.vstack(parts), src.generate(int(round(tc.CAL_S * src.fs))))
