@@ -34,10 +34,10 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QFileDialog, QWidget
 
 import tug_common as tc
+import tug_retro as tr
+from tug_retro import BAD, BG, CPU, FG, MUTED, PANEL, WARN, YOU
 
-BG, PANEL = QColor("#1e2430"), QColor("#262d3a")
-FG, MUTED = QColor("#e8ecf2"), QColor("#8a94a6")
-YOU, CPU, WARN, BAD = QColor("#3fb68b"), QColor("#e06c5a"), QColor("#f2c14e"), QColor("#ff6b6b")
+HUD_H = 64          # height of the top bar with the portraits, force bars and timer
 COMPONENTS = (("z1 β/α", QColor("#5fb3f5")),
               ("z2 β/(α+θ)", QColor("#f5a25f")),
               ("z3 β/θ", QColor("#f06fb0")))
@@ -85,6 +85,7 @@ class Game(QWidget):
         self.resize(1150, 760)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.rng = np.random.default_rng(a.seed)
+        self.art = tr.Art()                 # pixel font + sprites (presentation only)
 
         # source + processing
         if a.sim:
@@ -352,41 +353,44 @@ class Game(QWidget):
     # ----------------------------------------------------------- drawing
     def paintEvent(self, _):
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), BG)
         W, H = self.width(), self.height()
         st = self.stage
         if st == "check":
             self.draw_check(p, W, H)
         elif st == "cal_ready":
-            self.title(p, W, f"Baseline calibration ({self.a.cal_s:.0f} s)", 0.12 * H)
+            self.title(p, W, f"BASELINE CALIBRATION  {self.a.cal_s:.0f} S", 0.1 * H, WARN)
+            self.art.actor(p, self.art.you.get("sit"), YOU, W / 2, 0.78 * H, 2, self.clock())
             for i, s in enumerate([
                 "Sit comfortably. Eyes open, gaze on the dot in the middle of the screen.",
                 "Relax your face and jaw. Don't do anything special: this is your REST baseline.",
                 "Try not to blink much or move.",
                 "", "SPACE to start    ·    Q to quit"]):
-                self.line(p, W, s, 0.3 * H + i * 34, 16, FG if i < 3 else MUTED)
+                self.line(p, W, s, 0.22 * H + i * 34, 16, FG if i < 3 else MUTED)
+            self.press(p, W, "PRESS SPACE", 0.84 * H)
         elif st == "cal":
             left = max(0.0, self.a.cal_s - (time.monotonic() - self.cal_t0))
             n_clean = sum(w.clean for w in self.cal_windows)
-            self.line(p, W, f"REST  ·  {left:3.0f} s left", 0.1 * H, 22, YOU, True)
+            # nothing moves on this screen on purpose: it is the rest baseline
+            self.title(p, W, f"REST   {left:3.0f} S LEFT", 0.1 * H, YOU)
             self.line(p, W, f"clean windows so far: {n_clean} (need {tc.CAL_MIN_CLEAN})", 0.17 * H, 13,
                       YOU if n_clean >= tc.CAL_MIN_CLEAN else MUTED)
             p.setBrush(FG)
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(QPointF(W / 2, H / 2), 8, 8)
+            p.drawRect(QRectF(W / 2 - 8, H / 2 - 8, 16, 16))
             if self.a.sim:
                 self.line(p, W, f"sim: {self.src.mode.upper()}  (M rest/focus, J EMG burst)", 0.9 * H, 11, WARN)
             if self.last_w is not None and not self.last_w.clean:
                 self.line(p, W, ART_MSG[self.last_w.artifact], 0.62 * H, 16,
                           ART_COLOR[self.last_w.artifact], True)
         elif st == "cal_failed":
-            self.title(p, W, "Calibration failed", 0.15 * H, BAD)
+            self.title(p, W, "CALIBRATION FAILED", 0.15 * H, BAD)
             self.line(p, W, self.msg, 0.3 * H, 14)
             self.line(p, W, "SPACE to calibrate again    ·    C signal check    ·    Q quit", 0.45 * H, 16)
         elif st == "cal_done":
             c = self.cal
-            self.title(p, W, "Calibration saved", 0.12 * H, YOU)
+            self.title(p, W, "CALIBRATION SAVED", 0.12 * H, YOU)
+            self.art.actor(p, self.art.you.get("wave"), YOU, W / 2, 0.97 * H, 2, self.clock())
             self.line(p, W, f"{c.n_clean} of {c.n_windows} windows were clean "
                       f"({c.n_emg_rejected} dropped by the EMG z-gate).  "
                       f"Rest ln(EMG power): mean {c.emg_mu:.2f}, sd {c.emg_sd:.2f}", 0.25 * H, 14)
@@ -399,10 +403,21 @@ class Game(QWidget):
                       0.65 * H, 15, MUTED)
         elif st in ("ready", "play", "result"):
             self.draw_arena(p, W, H)
+        self.art.scanlines(p, QRectF(self.rect()))
         p.end()
 
-    def title(self, p, W, s, y, color=FG):
-        self.line(p, W, s, y, 28, color, True)
+    def clock(self) -> float:
+        """Seconds since the window opened (drives the sprite animations only)."""
+        return time.monotonic() - self.t0
+
+    def title(self, p, W, s, y, color=FG, px=24):
+        """Screen title in the pixel font (ASCII only)."""
+        self.art.text(p, QRectF(0, y, W, px * 2), s, px, color)
+
+    def press(self, p, W, s, y, color=WARN):
+        """Slowly blinking 'press a key' prompt (never shown during calibration or play)."""
+        if int(self.clock() * 1.6) % 2 == 0:
+            self.art.text(p, QRectF(0, y, W, 32), s, 16, color)
 
     def line(self, p, W, s, y, size=16, color=FG, bold=False):
         f = QFont()
@@ -414,9 +429,9 @@ class Game(QWidget):
 
     def draw_check(self, p, W, H):
         if self.a.sim:
-            self.title(p, W, "Signal check  ·  SIMULATED DATA (--sim), not the headset", 8, WARN)
+            self.title(p, W, "SIGNAL CHECK - SIMULATED DATA (--sim)", 14, WARN, 16)
         else:
-            self.title(p, W, "Signal check", 8)
+            self.title(p, W, "SIGNAL CHECK", 14, FG, 16)
         since = self.proc.seconds_since_data()
         if since is None or since > 1.0:
             s = (f"NO DATA from {self.src.name}" if since is None else
@@ -438,9 +453,7 @@ class Game(QWidget):
         for c in range(n):
             top = top0 + c * lane
             used = c in self.channels
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(PANEL if used else QColor("#222833"))
-            p.drawRect(QRectF(x0, top + 3, x1 - x0, lane - 6))
+            self.art.panel(p, QRectF(x0, top + 4, x1 - x0, lane - 8), PANEL if used else tr.PANEL_OFF)
             mid = top + lane / 2
             scale = (lane / 2 - 6) / 100.0
             p.setPen(QPen(MUTED, 1, Qt.PenStyle.DotLine))
@@ -453,20 +466,22 @@ class Game(QWidget):
                 step = max(1, len(y) // 1200)
                 pts = [QPointF(float(a), float(mid - np.clip(b, -100, 100) * scale))
                        for a, b in zip(xs[::step], y[::step])]
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 p.setPen(QPen(YOU if used else MUTED, 1.3))
                 p.drawPolyline(pts)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                 status, color = channel_status(y, buf[-len(y):, c], self.src.fs)
             f = QFont()
             f.setPointSize(12)
             f.setBold(True)
             p.setFont(f)
             p.setPen(FG if used else MUTED)
-            p.drawText(QRectF(x0 + 8, top + 6, 400, 20), Qt.AlignmentFlag.AlignLeft,
+            p.drawText(QRectF(x0 + 10, top + 10, 400, 20), Qt.AlignmentFlag.AlignLeft,
                        f"Channel {c + 1}" + ("  (used by the game)" if used else ""))
             p.setPen(color if used else MUTED)
             f.setBold(False)
             p.setFont(f)
-            p.drawText(QRectF(x0 + 8, top + lane - 28, x1 - x0 - 16, 20), Qt.AlignmentFlag.AlignLeft, status)
+            p.drawText(QRectF(x0 + 10, top + lane - 32, x1 - x0 - 20, 20), Qt.AlignmentFlag.AlignLeft, status)
         w = self.last_w
         if w is not None:
             art = w.artifact or "clean"
@@ -497,76 +512,101 @@ class Game(QWidget):
 
     def draw_arena(self, p, W, H):
         rs = self.round.s if self.round else None
+        art, t = self.art, self.clock()
+        AL, AR = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight
         left = tc.ROUND_S - rs.t if rs else tc.ROUND_S
         shown_round = self.round_no if rs else self.round_no + 1
-        adj = "   (Up / Down to change)" if self.stage in ("ready", "result") else ""
-        self.line(p, W, f"Round {shown_round}   ·   Level {self.level} / {tc.N_LEVELS}   ·   computer force "
-                  f"{self.difficulty:+.2f}{adj}", 8, 14, MUTED)
-        paused = self.stage == "play" and self.last_w is not None and not self.last_w.clean
-        self.line(p, W, f"{left:4.1f} s" + ("   (timer paused)" if paused else ""), 32, 20,
-                  WARN if paused else FG, True)
+        playing = self.stage == "play"
+        paused = playing and self.last_w is not None and not self.last_w.clean
+        pf = rs.player_force if rs else 0.0
+        cf = rs.computer_force if rs else self.difficulty
+        winner = self.last_result["winner"] if self.stage == "result" and self.last_result else ""
+
+        # ---- scene: forest, the two pullers and the rope. +1 = your side (right).
+        # The whole line-up slides with the rope; the loser ends up on the centre line.
+        s = max(1, int((H * 0.42 - HUD_H) / (154 - tr.FOREST_CROP)))      # sprite pixel size
+        scene_bot = HUD_H + (154 - tr.FOREST_CROP) * s
+        ground = art.forest_band(p, 0, HUD_H, W, s)
+        reach = W * 0.21
+        if rs:
+            self._rope_shown = rs.rope
+        elif self.stage != "result":
+            self._rope_shown = 0.0          # result screen keeps the final position of the round
+        cx = W / 2 + getattr(self, "_rope_shown", 0.0) * reach
+        p.fillRect(QRectF(W / 2 - s, ground, 2 * s, scene_bot - ground), FG)
+        for i in range(8):
+            p.fillRect(QRectF(W / 2 - s / 2, ground - (6 * i + 5) * s, s, 3 * s), QColor(245, 233, 184, 110))
+        clip = lambda v: max(-1.0, min(1.0, v / tc.FORCE_CLIP))
+        lean_you = 0.22 * clip(pf) if playing else 0.0          # lean back when pulling hard
+        lean_cpu = -0.22 * clip(cf) if playing else 0.0
+        step = playing and not paused                           # frozen during artifacts, like the rope
+        dy_you = -s if step and int(t * 4) % 2 else 0
+        dy_cpu = -s if step and int(t * 4 + 1) % 2 else 0
+        x_cpu, x_you = cx - reach, cx + reach
+        # the winner waves with the outer arm, so the rope hand stays on the rope
+        art.actor(p, art.cpu.get("wave" if winner == "computer" else "idle"), CPU, x_cpu, ground, s, t,
+                  mirror=winner == "computer", lean=lean_cpu, dy=dy_cpu)
+        art.actor(p, art.you.get("wave" if winner == "player" else "idle"), YOU, x_you, ground, s, t,
+                  mirror=winner != "player", lean=lean_you, dy=dy_you)
+        art.rope(p, art.hand(x_cpu, ground, s, +1, lean_cpu, dy_cpu),
+                 art.hand(x_you, ground, s, -1, lean_you, dy_you), s, cx)
+
+        # ---- HUD: portraits, force bars (-3..+3, zero in the middle), round timer
+        p.fillRect(QRectF(0, 0, W, HUD_H), tr.INK)
+        p.fillRect(QRectF(0, HUD_H - 2, W, 2), tr.EDGE_HI)
+        bw = W * 0.30
+        art.portrait(p, 8, 4, art.face_cpu, CPU)
+        art.text(p, QRectF(72, 8, bw, 20), "CPU", 16, CPU, AL)
+        art.text(p, QRectF(72, 8, bw, 20), f"{cf:+.2f}", 16, FG, AR)
+        art.force_bar(p, QRectF(72, 34, bw, 20), cf / tc.FORCE_CLIP, CPU, grow_left=True)
+        art.portrait(p, W - 62, 4, art.face_you, YOU, mirror=True)
+        art.text(p, QRectF(W - 72 - bw, 8, bw, 20), "YOU", 16, YOU, AR)
+        art.text(p, QRectF(W - 72 - bw, 8, bw, 20), f"{pf:+.2f}", 16, FG, AL)
+        art.force_bar(p, QRectF(W - 72 - bw, 34, bw, 20), pf / tc.FORCE_CLIP, YOU, grow_left=False)
+        art.text(p, QRectF(0, 8, W, 28), f"{left:.1f}", 24, WARN if paused else FG)
+        art.text(p, QRectF(0, 42, W, 12), "TIMER PAUSED" if paused else
+                 f"ROUND {shown_round}  LV {self.level}/{tc.N_LEVELS}", 8, WARN if paused else MUTED)
+
+        info = f"level {self.level}: computer force {self.difficulty:+.2f}"
+        if self.stage in ("ready", "result"):
+            info += "   (Up / Down to change)"
         if self.a.sim:
-            self.line(p, W, f"sim: {self.src.mode.upper()}   (M rest/focus, J EMG burst)", 62, 11, WARN)
+            info += f"   ·   sim: {self.src.mode.upper()}   (M rest/focus, J EMG burst)"
         elif self.note:
-            self.line(p, W, self.note, 62, 11, WARN)
+            info += "   ·   " + self.note
+        p.fillRect(QRectF(0, scene_bot, W, 24), tr.INK)
+        self.line(p, W, info, scene_bot + 3, 10, WARN if self.a.sim or self.note else MUTED)
 
-        # rope: +1 = your side (right)
-        ry = H * 0.22
-        x0, x1 = W * 0.12, W * 0.88
-        p.setPen(QPen(QColor("#c8a46a"), 6))
-        p.drawLine(QPointF(x0, ry), QPointF(x1, ry))
-        p.setPen(QPen(MUTED, 2, Qt.PenStyle.DashLine))
-        p.drawLine(QPointF(W / 2, ry - 50), QPointF(W / 2, ry + 50))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(CPU)
-        p.drawEllipse(QPointF(x0 - 30, ry), 26, 26)
-        p.setBrush(YOU)
-        p.drawEllipse(QPointF(x1 + 30, ry), 26, 26)
-        f = QFont()
-        f.setPointSize(12)
-        f.setBold(True)
-        p.setFont(f)
-        p.setPen(FG)
-        p.drawText(QRectF(x0 - 80, ry + 30, 100, 24), Qt.AlignmentFlag.AlignHCenter, "COMPUTER")
-        p.drawText(QRectF(x1 - 20, ry + 30, 100, 24), Qt.AlignmentFlag.AlignHCenter, "YOU")
-        rope = rs.rope if rs else 0.0
-        fx = W / 2 + rope * (x1 - x0) / 2
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(WARN)
-        p.drawRect(QRectF(fx - 6, ry - 36, 12, 72))
-
-        # force bars (scale -3..+3, zero in the middle)
-        by = H * 0.36
-        bx0, bx1 = W * 0.25, W * 0.75
-        for i, (name, val, col) in enumerate((("your", rs.player_force if rs else 0.0, YOU),
-                                              ("computer", rs.computer_force if rs else self.difficulty, CPU))):
-            y = by + i * 34
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(PANEL)
-            p.drawRect(QRectF(bx0, y, bx1 - bx0, 22))
-            zero = (bx0 + bx1) / 2
-            wpx = max(-1.0, min(1.0, val / tc.FORCE_CLIP)) * (bx1 - bx0) / 2
-            p.setBrush(col)
-            p.drawRect(QRectF(min(zero, zero + wpx), y, abs(wpx), 22))
-            p.setPen(QPen(MUTED, 1))
-            p.drawLine(QPointF(zero, y - 3), QPointF(zero, y + 25))
-            f.setPointSize(11)
-            f.setBold(False)
-            p.setFont(f)
-            p.setPen(FG)
-            p.drawText(QRectF(bx0 - 170, y + 2, 160, 20), Qt.AlignmentFlag.AlignRight, f"{name} force {val:+.2f}")
+        # ---- banners inside the scene
+        w = self.last_w
+        banner_y = HUD_H + 12
+        if paused:
+            msg = ART_MSG[w.artifact].upper()
+            p.fillRect(QRectF(W / 2 - len(msg) * 8 - 16, banner_y - 8, len(msg) * 16 + 32, 32), QColor(2, 3, 10, 200))
+            art.text(p, QRectF(0, banner_y, W, 20), msg, 16, ART_COLOR[w.artifact])
+        elif playing and rs.wall_t < 1.2:
+            art.text(p, QRectF(0, banner_y, W, 40), "PULL!", 32, WARN)
+        elif self.stage == "ready":
+            art.text(p, QRectF(0, banner_y, W, 40), "READY?", 32, FG)
+            self.press(p, W, "PRESS SPACE", banner_y + 48)
+        elif winner:
+            who = {"player": "YOU WIN!", "computer": "CPU WINS", "draw": "DRAW", "quit": "STOPPED"}[winner]
+            art.text(p, QRectF(0, banner_y, W, 40), who, 32,
+                     {"player": YOU, "computer": CPU}.get(winner, FG))
+            if self.last_result["level_up"] and int(t * 3) % 2 == 0:
+                art.text(p, QRectF(W * 0.5, banner_y + 48, W * 0.5, 20), "LEVEL UP!", 16, WARN)   # over your side
 
         # CI_smooth plot, last 30 s
         hist = list(self.hist)
         n = self.hist.maxlen
-        self.plot(p, QRectF(W * 0.08, H * 0.475, W * 0.84, H * 0.205), hist, n,
+        self.plot(p, QRectF(W * 0.08, H * 0.485, W * 0.84, H * 0.195), hist, n,
                   [(1, CPU, 2, Qt.PenStyle.DashLine), (0, YOU, 2.5, Qt.PenStyle.SolidLine)],
                   ticks=(-2, -1, 0, 1, 2))
+        f = QFont()
         f.setPointSize(10)
-        f.setBold(False)
         p.setFont(f)
         p.setPen(MUTED)
-        p.drawText(QRectF(0, H * 0.68 + 2, W, 18), Qt.AlignmentFlag.AlignHCenter,
+        p.drawText(QRectF(0, H * 0.68 + 4, W, 18), Qt.AlignmentFlag.AlignHCenter,
                    "green: your CI (smoothed) = 0.45·z1 + 0.35·z2 + 0.20·z3   ·   red dashed: computer force   ·   "
                    "ticks: yellow blink, purple EMG, red flat   ·   last 30 s")
 
@@ -608,9 +648,6 @@ class Game(QWidget):
                    "band power, log scale (µV², 3 s window); gaps = artifact")
 
         # messages
-        w = self.last_w
-        if self.stage == "play" and w is not None and not w.clean:
-            self.line(p, W, ART_MSG[w.artifact], H * 0.44, 18, ART_COLOR[w.artifact], True)
         if self.stage == "ready":
             if getattr(self, "cal_source", ""):
                 self.line(p, W, "Calibration: " + self.cal_source, H * 0.95, 10, MUTED)
@@ -626,7 +663,7 @@ class Game(QWidget):
                 extra += f"   INVALID round: under {tc.MIN_CLEAN_TIME_FRAC:.0%} clean"
             mci = f"{r['mean_CI']:+.2f}" if r["mean_CI"] != "" else "-"
             self.line(p, W, f"{who}  ({how}, {r['duration_s']:.0f} s, mean CI {mci}, "
-                      f"{r['pct_clean_windows']}% clean){extra}", H * 0.44, 16,
+                      f"{r['pct_clean_windows']}% clean){extra}", H * 0.445, 13,
                       YOU if r["winner"] == "player" else CPU, True)
             self.line(p, W, "SPACE next round   ·   B recalibrate   ·   C signal check   ·   Q quit", H * 0.9, 14)
         elif self.stage == "play":
@@ -637,9 +674,7 @@ class Game(QWidget):
         """Time plot of hist columns (y range lo..hi) with artifact ticks at the bottom.
         Non-finite values leave a gap in the line."""
         px0, px1, py0, py1 = rect.left(), rect.right(), rect.top(), rect.bottom()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(PANEL)
-        p.drawRect(rect)
+        self.art.panel(p, rect)
 
         def ymap(v):
             return py1 - (min(hi, max(lo, v)) - lo) / (hi - lo) * (py1 - py0)
@@ -660,6 +695,7 @@ class Game(QWidget):
             if h[2]:
                 p.setPen(QPen(ART_COLOR[h[2]], 3))
                 p.drawLine(QPointF(x, py1 - tick_h), QPointF(x, py1))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)      # data lines stay smooth
         for col_i, color, width, style in series:
             p.setPen(QPen(color, width, style))
             seg = []
@@ -670,6 +706,7 @@ class Game(QWidget):
                 if len(seg) > 1:
                     p.drawPolyline(seg)
                 seg = []
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def legend(self, p, x, y, w, items):
         """Coloured labels in one row (bold, left to right)."""

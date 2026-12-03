@@ -25,6 +25,7 @@ electrodes sets how hard you pull. The index is computed exactly as in your spec
 All constants live at the top of `tug_common.py`.
 
 **Added on top of the spec:**
+- a **retro pixel-art look** (see *Look* below): presentation only, the signal path, timing and logs are unchanged;
 - a **signal-check screen** that opens first, so you can see the game is really receiving your EEG;
 - **10 levels**: only the computer's force changes; your signal and CI are untouched (see *Levels*);
 - an LSL marker stream (`TugOfWar_Markers`) so LabRecorder can align events with the EEG;
@@ -41,11 +42,31 @@ dropped before μ/σ of f1–f3 are computed (and the 60-clean-window minimum is
 Calibration files from v2 have no EMG baseline: the game then uses only the 0.35 limit and
 asks you to recalibrate (B).
 
+## Look
+
+The window is drawn like an old arcade game: forest arena, pixel characters, a top bar with the two
+force bars and the round timer. The player is "Pixel Roy"; the computer is the same sprite with a
+swapped palette. What the drawing means:
+
+* the whole line-up slides with the rope (the red flag is the rope position); you win when the flag
+  reaches your side, at which point the computer has been dragged onto the centre line;
+* each character leans back in proportion to its own force and steps while the rope is live; both
+  freeze during an artifact window, exactly when the rope and the round timer freeze;
+* the force bars are still -3..+3 with zero in the middle, and each one **fills towards its owner's
+  side** when that side pulls harder (the number next to it is the raw value, as before);
+* the calibration screen is deliberately static (a fixation square and a countdown), so the rest
+  baseline is not recorded while something moves on screen;
+* the three plots are unchanged apart from colours.
+
+Drawing helpers are in `tug_retro.py`, assets and their credits in `assets/`. If `assets/` is missing
+the game still runs with plain blocks and the default font.
+
 ## Files
 
 | File | What it does |
 |---|---|
 | `tug_game.py` | The game window: signal check, calibration, rounds, display, logging |
+| `tug_retro.py` | Pixel-art drawing helpers: sprites, pixel font, panels, forest, rope (no game logic) |
 | `tug_common.py` | Signal processing, CI, calibration, rope/computer logic, `--sim` generator (no GUI) |
 | `tug_analyze.py` | Session summary (`summary.txt` + `summary.png`); `--demo` simulates a session |
 
