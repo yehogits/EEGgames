@@ -91,13 +91,17 @@ focus and L_hf (target |r| < 0.1).
 ## Look
 
 The window is drawn like an old arcade game: forest arena, pixel characters, a top bar with the two
-force bars and the round timer. The player is "Pixel Roy"; the computer is the same sprite with a
-swapped palette. What the drawing means:
+force bars and the round timer. The player is "Pixel Roy"; the computer is a robot. What the
+drawing means:
 
 * the whole line-up slides with the rope (the red flag is the rope position); you win when the flag
   reaches your side, at which point the computer has been dragged onto the centre line;
-* each character leans back in proportion to its own force and steps while the rope is live; both
-  freeze during an artifact window, exactly when the rope and the round timer freeze;
+* poses follow the forces: both lean back and **pull** while the forces are within 0.15 of each other;
+  otherwise the weaker side is drawn **being dragged** forward (the rope moves with player − computer
+  force). After the round the rope drops: when the robot wins it raises a fist and Roy hangs his
+  head; when you win, Roy pumps his fists and the robot slumps, visor dark and smoking;
+* the characters step while the rope is live and freeze (pose and animation) during an artifact
+  window, exactly when the rope and the round timer freeze;
 * the force bars are still -3..+3 with zero in the middle, and each one **fills towards its owner's
   side** when that side pulls harder (the number next to it is the raw value, as before);
 * the calibration screen is deliberately static (a fixation square and a countdown), so the rest

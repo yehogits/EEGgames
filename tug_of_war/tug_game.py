@@ -38,6 +38,7 @@ import tug_retro as tr
 from tug_retro import BAD, BG, CPU, FG, MUTED, PANEL, WARN, YOU
 
 HUD_H = 64          # height of the top bar with the portraits, force bars and timer
+POSE_DEADBAND = 0.15  # force gap (player - computer) before the weaker side is drawn being dragged
 COMPONENTS = (("z1 β/α", QColor("#5fb3f5")),
               ("z2 β/(α+θ)", QColor("#f5a25f")),
               ("z3 β/θ", QColor("#f06fb0")))
@@ -633,20 +634,33 @@ class Game(QWidget):
         p.fillRect(QRectF(W / 2 - s, ground, 2 * s, scene_bot - ground), FG)
         for i in range(8):
             p.fillRect(QRectF(W / 2 - s / 2, ground - (6 * i + 5) * s, s, 3 * s), QColor(245, 233, 184, 110))
-        clip = lambda v: max(-1.0, min(1.0, v / tc.FORCE_CLIP))
-        lean_you = 0.22 * clip(pf) if playing else 0.0          # lean back when pulling hard
-        lean_cpu = -0.22 * clip(cf) if playing else 0.0
+        # poses: whoever pulls less is being dragged (the rope moves with player - computer force);
+        # a small dead band keeps both pulling when the forces are close, so nothing flickers
+        if winner == "player":
+            pose_you, pose_cpu = "win", "lose"
+        elif winner == "computer":
+            pose_you, pose_cpu = "down", "win"
+        elif playing:
+            pose_you = "drag" if cf - pf > POSE_DEADBAND else "pull"
+            pose_cpu = "drag" if pf - cf > POSE_DEADBAND else "pull"
+        else:
+            pose_you = pose_cpu = "idle"
+        spr_you, spr_cpu = art.you.get(pose_you), art.cpu.get(pose_cpu)
         step = playing and not paused                           # frozen during artifacts, like the rope
+        if step:
+            self._anim_t = t                                    # animation clock, stops while paused
+        ta = getattr(self, "_anim_t", 0.0)
         dy_you = -s if step and int(t * 4) % 2 else 0
         dy_cpu = -s if step and int(t * 4 + 1) % 2 else 0
         x_cpu, x_you = cx - reach, cx + reach
-        # the winner waves with the outer arm, so the rope hand stays on the rope
-        art.actor(p, art.cpu.get("wave" if winner == "computer" else "idle"), CPU, x_cpu, ground, s, t,
-                  mirror=winner == "computer", lean=lean_cpu, dy=dy_cpu)
-        art.actor(p, art.you.get("wave" if winner == "player" else "idle"), YOU, x_you, ground, s, t,
-                  mirror=winner != "player", lean=lean_you, dy=dy_you)
-        art.rope(p, art.hand(x_cpu, ground, s, +1, lean_cpu, dy_cpu),
-                 art.hand(x_you, ground, s, -1, lean_you, dy_you), s, cx)
+        if winner:                                              # round over: the rope lies on the ground
+            art.rope(p, QPointF(x_cpu, ground - 3 * s), QPointF(x_you, ground - 3 * s), s, cx)
+        # every pose faces right; the player stands on the right, so it is drawn mirrored
+        art.actor(p, spr_cpu, CPU, x_cpu, ground, s, ta, dy=dy_cpu)
+        art.actor(p, spr_you, YOU, x_you, ground, s, ta, mirror=True, dy=dy_you)
+        if not winner:
+            art.rope(p, art.hand(spr_cpu, x_cpu, ground, s, ta, dy=dy_cpu),
+                     art.hand(spr_you, x_you, ground, s, ta, mirror=True, dy=dy_you), s, cx)
 
         # ---- HUD: portraits, force bars (-3..+3, zero in the middle), round timer
         p.fillRect(QRectF(0, 0, W, HUD_H), tr.INK)
